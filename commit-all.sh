@@ -100,7 +100,7 @@ if [ -z "${SKIP_GDRIVE:-}" ]; then
   GDRIVE_PY="${GDRIVE_PY:-$GDRIVE_DIR/.venv/bin/python3}"
   [ -x "$GDRIVE_PY" ] || GDRIVE_PY="python3"
   GDRIVE_SCRIPTS=(
-    sync_pdlf-backups.py
+    sync_pdlf_backups.py
     sync_pdlf.py
     sync_data_mybizz_mgt.py
     sync_dev.py
