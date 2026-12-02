@@ -1,0 +1,1 @@
+cd ~/gdrive_sync && for s in sync_pdlf_backups.py sync_pdlf.py sync_data_mybizz_mgt.py sync_dev.py sync_mybizz.py; do .venv/bin/python3 "$s"; done
