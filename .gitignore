@@ -1,2 +1,5 @@
 __pycache__/
 *.bak-*
+
+# Archive folders stay on the PC only
+archive/
