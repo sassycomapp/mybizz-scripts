@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Commit, update GBrain, sync Google Drive and push every repository on the list below with one command.
+# Commit, update GBrain and push every repository on the list below with one command.
 # Before committing it also: copies each changed MyBizz skill into its installed OpenCode copy, rebuilds
 # gstack's OpenCode skills when gstack's sources changed, and refreshes the graph of each app repository
 # committed since its last graph.
@@ -15,6 +15,7 @@ REPOS=(
   /mnt/c/dev/dev-mb-3-cs/mb-3-cs-project-library
   /mnt/c/dev/dev-mb-4-ecom/mb-4-ecom-project-library
   /mnt/c/dev/dev-mb-1-fda/mb-1-fda-project-library
+  /mnt/c/dev/dev-mb-2-subs/mb-2-subs-project-library
   /mnt/c/dev/project-library-global
   /mnt/c/mybizz/mb-project-docs
   /mnt/c/mybizz/mb-memory-system-diagnostic
@@ -94,52 +95,11 @@ if [ -z "${SKIP_SYNC:-}" ]; then
   cat "$tmp" >> "$LOG"; rm -f "$tmp"
 else echo "   skipped"; fi
 
-echo; echo "######## 3. Google Drive Sync"
-if [ -z "${SKIP_GDRIVE:-}" ]; then
-  GDRIVE_DIR="${GDRIVE_DIR:-$HOME/gdrive_sync}"
-  GDRIVE_PY="${GDRIVE_PY:-$GDRIVE_DIR/.venv/bin/python3}"
-  [ -x "$GDRIVE_PY" ] || GDRIVE_PY="python3"
-  GDRIVE_SCRIPTS=(
-    sync_pdlf_backups.py
-    sync_pdlf.py
-    sync_data_mybizz_mgt.py
-    sync_dev.py
-    sync_mybizz.py
-  )
-  if [ -d "$GDRIVE_DIR" ]; then
-    for s in "${GDRIVE_SCRIPTS[@]}"; do
-      folder="${s#sync_}"
-      folder="${folder%.py}"
-      if [ -f "$GDRIVE_DIR/$s" ]; then
-        out="$(cd "$GDRIVE_DIR" && "$GDRIVE_PY" "$s" 2>&1)"; rc=$?
-        err_count="$(echo "$out" | sed -n 's/.*"errors":[[:space:]]*\([0-9][0-9]*\).*/\1/p' | tail -1)"
-        if [ $rc -eq 0 ] && [ "${err_count:-0}" -eq 0 ]; then
-          echo "   \"$folder synced to G-Drive\" & \"No errors\""
-        else
-          FAILED=$((FAILED + 1))
-          echo "   \"$folder synced to G-Drive\" & \"Errors (${err_count:-script failed}):\""
-          err_lines="$(echo "$out" | grep '^\[ERROR\]')"
-          if [ -n "$err_lines" ]; then
-            echo "$err_lines" | sed 's/^/      /'
-          else
-            echo "$out" | tail -8 | sed 's/^/      /'
-          fi
-        fi
-      else
-        FAILED=$((FAILED + 1))
-        echo "   ERROR: missing $GDRIVE_DIR/$s"
-      fi
-    done
-  else
-    FAILED=$((FAILED + 1))
-    echo "   ERROR: Google Drive sync directory not found: $GDRIVE_DIR"
-  fi
-else echo "   skipped"; fi
-
-echo; echo "######## 4. Push"
+echo; echo "######## 3. Push"
 for r in "${REPOS[@]}"; do
   name="$(basename "$r")"
-  out="$(git -C "$r" push 2>&1)"; rc=$?
+  if git -C "$r" rev-parse --abbrev-ref @{u} >/dev/null 2>&1; then out="$(git -C "$r" push 2>&1)"; rc=$?
+  else out="$(git -C "$r" push -u origin HEAD 2>&1)"; rc=$?; fi
   if [ $rc -eq 0 ]; then PUSH[$name]="$(echo "$out" | grep -q 'Everything up-to-date' && echo 'already up to date' || echo 'pushed')"
   else PUSH[$name]="FAILED"; FAILED=$((FAILED + 1)); echo "---- $name"; echo "$out" | tail -4 | cut -c1-200 | sed 's/^/   /'; fi
 done
@@ -149,7 +109,7 @@ printf '   %-28s %-26s %s\n' "repository" "commit" "push"
 for r in "${REPOS[@]}"; do name="$(basename "$r")"; printf '   %-28s %-26s %s\n' "$name" "${COMMIT[$name]%% -*}" "${PUSH[$name]}"; done
 echo
 if [ $BLOCKED -gt 0 ]; then echo "$BLOCKED repository(ies) were BLOCKED. Read the message above, fix it, and run the same command again."; fi
-if [ $FAILED -gt 0 ]; then echo "$FAILED problem(s) with GBrain, Google Drive sync, or the push. Paste this summary to Claude."; fi
+if [ $FAILED -gt 0 ]; then echo "$FAILED problem(s) with GBrain or the push. Paste this summary to Claude."; fi
 [ $BLOCKED -eq 0 ] && [ $FAILED -eq 0 ] && echo "All done."
 echo "Full log: $LOG"
 [ $BLOCKED -eq 0 ] && [ $FAILED -eq 0 ]
