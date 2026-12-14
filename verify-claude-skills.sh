@@ -13,6 +13,12 @@ archify mb-archify-scope mb-close-out mb-form-builder mb-project-docs mb-sentine
 pdlf-init graphify secure-software-engineering security-audit-methodology wireframe
 gstack cso office-hours qa qa-only benchmark canary plan-eng-review plan-design-review design-consultation design-review
 test-audit retro review ship"
+# Paths a skill names that are absent on this PC by design (path|reason).
+OPTIONAL="~/.local/bin/aside|Aside browser, macOS only
+~/.gstack/retros/|created by the first retro run
+~/vaults/my-project|example folder in graphify's help text
+~/.claude/skills/gstack/bin/gstack-cso-launcher.exe|Windows build of the cso launcher"
+is_optional() { printf '%s\n' "$OPTIONAL" | cut -d'|' -f1 | grep -qxF -- "$1"; }
 PASS=0; FAIL=0
 for n in $REQUIRED; do
   f="$CS/$n/SKILL.md"
@@ -22,8 +28,10 @@ for n in $REQUIRED; do
   if ! printf '%s\n' "$fm" | grep -q '^description:'; then echo "FAIL  $n: no description"; FAIL=$((FAIL + 1)); continue; fi
   if [ "$name" != "$n" ]; then echo "FAIL  $n: front matter name is '$name'"; FAIL=$((FAIL + 1)); continue; fi
   missing=""
-  for p in $(grep -oE '(/mnt/c/[A-Za-z0-9._/-]+|~/[A-Za-z0-9._/-]+)' "$f" | grep -v '[{}<>*]' | sort -u); do
-    q="${p/#\~/$HOME}"; q="${q%.}"; q="${q%,}"; q="${q%)}"
+  for p in $(grep -oE '(/mnt/c/|~/)[^[:space:]`"'"'"'(),;]+' "$f" | grep -v '[][{}<>*|]' | sort -u); do
+    p="${p%.}"; p="${p%:}"
+    is_optional "$p" && continue
+    q="${p/#\~/$HOME}"
     [ -e "$q" ] || missing="$missing $p"
   done
   if [ -n "$missing" ]; then echo "WARN  $n: paths not found:$missing"; fi
