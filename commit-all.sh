@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Commit, update GBrain and push every repository on the list below with one command.
-# Before committing it also: copies each changed MyBizz skill into its installed OpenCode copy, rebuilds
-# gstack's OpenCode skills when gstack's sources changed, and refreshes the graph of each app repository
-# committed since its last graph.
+# Before committing it also: copies each changed MyBizz skill and pdlf-init into its installed copy, which
+# OpenCode reads directly and Claude Code reads through its link in ~/.claude/skills; rebuilds gstack's
+# OpenCode skills when gstack's sources changed (Claude Code reads gstack's own checkout); and refreshes the
+# graph of each app repository committed since its last graph.
 #   bash commit-all.sh "your message"   does everything
 #   bash commit-all.sh --status         only shows what would be committed; changes nothing
 SYNC="${SYNC:-/mnt/c/mybizz/scripts/sync-gbrain.sh}"
@@ -59,6 +60,9 @@ for src in /mnt/c/mybizz/mb-*/mb-*.md; do
     { awk 'c<2{print} /^---$/{c++}' "$dst"; printf '%s\n' "$body_src"; } > "$dst.new" && mv "$dst.new" "$dst" && echo "   installed skill updated: $n"
   fi
 done
+# pdlf-init: its source is a complete SKILL.md; the installed copy is replaced whole when it differs.
+PI_SRC=/mnt/c/pdlf/pdlf-library/skills-local/pdlf-init/SKILL.md; PI_DST="$SKILLS/pdlf-init/SKILL.md"
+if [ -f "$PI_SRC" ] && [ -f "$PI_DST" ] && ! cmp -s "$PI_SRC" "$PI_DST"; then cp "$PI_SRC" "$PI_DST" && echo "   installed skill updated: pdlf-init"; fi
 # gstack: rebuild its OpenCode skills when any of its sources changed since the last rebuild.
 GS=/mnt/c/mybizz/gstack; STAMP="$LOGDIR/gstack-rebuild.stamp"
 if [ -d "$GS" ] && { [ ! -f "$STAMP" ] || [ -n "$(find "$GS" -path "$GS/.git" -prune -o -path "$GS/.opencode" -prune -o -path "$GS/node_modules" -prune -o -type f -newer "$STAMP" -print -quit)" ]; }; then
