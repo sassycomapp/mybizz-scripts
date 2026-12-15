@@ -17,10 +17,9 @@ $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -Ru
 Register-ScheduledTask -TaskName 'MorningTasks' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 "created  MorningTasks"
 
-# The monthly Ubuntu export was last done by hand on 2026-11-14.
 $dir = 'C:\mybizz\logs\morning-tasks'
 New-Item -ItemType Directory -Force $dir | Out-Null
 if (-not (Test-Path "$dir\state.json")) {
-  @{ daily = $null; weekly = $null; monthly = '2026-11-14' } | ConvertTo-Json | Set-Content "$dir\state.json"
+  @{ daily = $null; weekly = $null } | ConvertTo-Json | Set-Content "$dir\state.json"
   "seeded   state.json"
 }
