@@ -17,6 +17,7 @@ REPOS=(
   /mnt/c/dev/dev-mb-4-ecom/mb-4-ecom-project-library
   /mnt/c/dev/dev-mb-1-fda/mb-1-fda-project-library
   /mnt/c/dev/dev-mb-2-subs/mb-2-subs-project-library
+  /mnt/c/dev/dev-mb-5-mgmt/mb-5-mgmt-project-library
   /mnt/c/dev/project-library-global
   /mnt/c/mybizz/mb-project-docs
   /mnt/c/mybizz/mb-memory-system-diagnostic
