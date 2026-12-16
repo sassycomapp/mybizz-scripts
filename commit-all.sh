@@ -29,6 +29,7 @@ REPOS=(
   /mnt/c/mybizz/mb-form-builder
   /mnt/c/mybizz/mb-close-out
   /mnt/c/mybizz/scripts
+  /mnt/c/dev/project-template
 )
 fi
 
@@ -82,7 +83,8 @@ echo "   done"
 echo; echo "######## 1. Commit"
 for r in "${REPOS[@]}"; do
   name="$(basename "$r")"; echo; echo "---- $name"
-  if ! grep -q "mb-doc-check" "$r/.git/hooks/pre-commit" 2>/dev/null; then echo "   WARNING: the mb-doc-check hook is not installed in this repository"; fi
+  # project-template has no hook on purpose: every project library is copied from it, so a document code there would be shared by every copy.
+  if [ "$name" != "project-template" ] && ! grep -q "mb-doc-check" "$r/.git/hooks/pre-commit" 2>/dev/null; then echo "   WARNING: the mb-doc-check hook is not installed in this repository"; fi
   porc="$(git -C "$r" status --porcelain)"
   if [ -z "$porc" ]; then COMMIT[$name]="nothing to commit"; echo "   nothing to commit"; continue; fi
   echo "$porc" | head -8 | sed 's/^/   /'; [ "$(echo "$porc" | wc -l)" -gt 8 ] && echo "   ... and $(( $(echo "$porc" | wc -l) - 8 )) more"
