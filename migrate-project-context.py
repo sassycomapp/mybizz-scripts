@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refile a project's existing documents into the folders of the project template, in place (PDLF Step 11, route B).
+"""Refile a project's existing documents into the project library's standard folders, in place (PDLF Step 11, route B).
 
     python3 /mnt/c/mybizz/scripts/migrate-project-context.py <slug> --check   changes nothing; reports problems
     python3 /mnt/c/mybizz/scripts/migrate-project-context.py <slug> --run     checks again, then moves and repairs
@@ -11,7 +11,7 @@ with both paths relative to the project library. Only files that move have a row
 
 Every file is moved with `git mv`, so its history follows it. Every document keeps its doc-id, so the
 mb-doc-check commit hook recognises each move and rewrites the links to it at the next commit-all.
-A new path may hold a placeholder of the template (at most 40 lines); the placeholder is replaced.
+A new path may hold a placeholder (at most 40 lines); the placeholder is replaced.
 The repository must be fully committed before --run, so every file stays recoverable from Git.
 """
 import os, re, subprocess, sys, datetime
