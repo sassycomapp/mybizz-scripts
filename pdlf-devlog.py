@@ -6,8 +6,9 @@
     python3 pdlf-devlog.py {slug} --out F    writes to F instead (for trials)
 
 It reads temp/devlog.json, which pdlf-devlog.sql has just written from the ledger, and removes that file. The step
-names come from pdlf-step-list.md; the routes and gates come from Step 1's configuration, their one home. The whole
-devlog is built again each time, so it cannot drift from the ledger. Its front matter is kept.
+names come from pdlf-step-list.md; the routes, gates and planned stops come from Step 1's configuration, their one
+home; the groups of tickets come from the run's ticket-list.md. The whole devlog is built again each time, so it cannot
+drift from the ledger. Its front matter is kept.
 """
 import datetime
 import json
@@ -47,17 +48,21 @@ def section(text, heading):
 
 
 def load_steps():
-    steps, phase = [], None
+    """The 49 steps as (number, name, phase), and the name of each phase."""
+    steps, phases, phase = [], {}, None
     for line in read(STEP_LIST).splitlines():
-        m = re.match(r"^## Phase ([A-G])\b", line)
+        m = re.match(r"^## Phase ([A-G]) — (.+)$", line)
         if m:
             phase = m.group(1)
+            phases[phase] = m.group(2).strip()
         m = re.match(rf"^\| ({STEP}) \| ([^|]+) \|", line)
         if m and phase:
             steps.append((m.group(1), m.group(2).strip(), phase))
     if len(steps) != 49:
         fail(f"the step list holds {len(steps)} steps, not 49")
-    return sorted(steps, key=lambda s: (int(re.match(r"\d+", s[0]).group()), s[0]))
+    if len(phases) != 7:
+        fail(f"the step list names {len(phases)} phases, not 7")
+    return sorted(steps, key=lambda s: (int(re.match(r"\d+", s[0]).group()), s[0])), phases
 
 
 def load_routes(known):
@@ -87,25 +92,57 @@ def load_gates():
     return gates
 
 
-def required_steps(route, app_number, parts, routes):
-    text = routes[route]
-    need = set(re.findall(rf"(?<!\w){STEP}(?!\w)", text))
-    for name in parts:
-        if name in text:
-            need |= set(parts[name])
-    if "release part of its app" in text:
-        need |= set(parts["Mgmt release" if app_number == 5 else "Product release"])
-    return need
+def load_stops(known):
+    """The planned stops: step number -> what David does there."""
+    stops = {}
+    for cells in rows(section(read(CONFIG), "The planned stops")):
+        m = re.match(rf"({STEP})\b", cells[0])
+        if m:
+            stops[m.group(1)] = cells[1][0].lower() + cells[1][1:]
+    if len(stops) != 11 or set(stops) - known:
+        fail("the planned stops in Step 1's configuration are not in the form this script reads")
+    return stops
 
 
-def ticket_total(library, run):
+def run_order(route, app_number, parts, routes):
+    """The route's steps in the order in which the run carries them out."""
+    order = []
+    for piece in (x.strip() for x in routes[route].split(",")):
+        if "release part of its app" in piece:
+            order += parts["Mgmt release" if app_number == 5 else "Product release"]
+        elif piece in parts:
+            order += parts[piece]
+        elif re.fullmatch(STEP, piece):
+            order.append(piece)
+        elif piece != "with one ticket":
+            fail(f"the route '{route}' holds a part this script does not know: {piece}")
+    return order
+
+
+def load_tickets(library, run, route):
+    """(tickets, groups): the ticket names of the run in build order, and [(label, tickets, what David can try)]."""
     folder = os.path.join(library, "pdlf-tickets", run)
-    if not os.path.isdir(folder):
-        return 0
-    return sum(1 for f in os.listdir(folder) if re.match(r"^\d+-f-.+\.md$", f))
+    names = sorted((f[:-3] for f in os.listdir(folder) if re.match(r"^\d+-f-.+\.md$", f)),
+                   key=lambda n: int(n.split("-")[0])) if os.path.isdir(folder) else []
+    groups, grouped = [], set()
+    listing = os.path.join(folder, "ticket-list.md")
+    if os.path.isfile(listing):
+        m = re.search(r"(?ms)^## Groups\n(.*?)(?=^## |\Z)", read(listing))
+        for cells in rows(m.group(1)) if m else []:
+            n = re.fullmatch(r"(\d+)(?: to (\d+))?", cells[1]) if len(cells) > 1 else None
+            if n:
+                first, last = int(n.group(1)), int(n.group(2) or n.group(1))
+                members = [t for t in names if first <= int(t.split("-")[0]) <= last and t not in grouped]
+                grouped |= set(members)
+                groups.append((cells[1], members, cells[2] if len(cells) > 2 else ""))
+    if groups or route == "correction":  # a ticket written later, by a correction or by Step 41
+        groups += [(t.split("-")[0], [t], "") for t in names if t not in grouped]
+    if route == "correction" and not groups:
+        groups = [("", [], "")]
+    return names, groups
 
 
-def status_of(row, total):
+def status_of(row, total, waiting):
     """(status, result) of a required step. total: the run's tickets for a ticket step, otherwise None."""
     if not row:
         return "Not started", ""
@@ -113,6 +150,8 @@ def status_of(row, total):
     if total is None:
         if row["blocked"]:
             return "WIP (blocked)", ""
+        if waiting:
+            return "WIP (waiting for David)", ""
         if row["in_progress"]:
             return "WIP", ""
         if row["pending"]:
@@ -122,70 +161,190 @@ def status_of(row, total):
     else:
         total = max(total, row["rows"])
         if done < total:
-            return f"WIP ({done} of {total} tickets{', blocked' if row['blocked'] else ''})", ""
+            extra = ", blocked" if row["blocked"] else ", waiting for David" if waiting else ""
+            return f"WIP ({done} of {total} tickets{extra})", ""
     n = int(row["issues"])
     return "Run Completed", f"Build Complete (with open issues: {n})" if n else "Build Complete (without open issues)"
 
 
-def gate_of(step, row, gates, total):
-    if step not in gates:
-        return ""
-    if total is not None and (total or row):
-        return f"Gate ({row['gates_passed'] if row else 0} of {max(total, row['rows'] if row else 0)} passed)"
-    if row and row["gates_passed"]:
-        return "Gate (passed)"
-    return "Gate (reopened)" if row and row["gates_reopened"] else "Gate"
+def group_status(members, tickets):
+    """The status of a group of tickets."""
+    state = [tickets.get(t) for t in members]
+    if members and all(t and t["passed"] and t["steps"].get("39") == "complete" for t in state):
+        return "Finished"
+    ready = sum(1 for t in state if t and (t["passed"] or t["ready"]))
+    if members and ready == len(members):
+        return "Ready for David"
+    return f"WIP ({ready} of {len(members)} ready)" if any(state) else "Not started"
+
+
+def label(group):
+    text = group[0]
+    return ("Tickets " if " to " in text else "Ticket ") + text if text else "The ticket"
+
+
+def plain(text, limit=300):
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " ..."
+
+
+def table_line(*cells):
+    return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"
+
+
+def build_run(e, data, library, steps, phases, parts, routes, gates, stops):
+    run, entry = e["run"], str(int(e["step"]))
+    names = {s[0]: s[1] for s in steps}
+    route = (e["record"] or {}).get("route")
+    if route not in routes:  # an entry record made before the routes were named
+        route = {"2": "application", "3": "application", "6": "release", "7": "client-template",
+                 "8": "management-app"}.get(entry, "feature")
+    order = ["1", entry] + run_order(route, e["app_number"], parts, routes)
+    found = {(str(int(r["step_number"])) if r["step_number"].isdigit() else r["step_number"]): r
+             for r in data["steps"] if r["run"] == run}
+    waiting = [w for w in data["waiting"] if w["run"] == run]
+    tickets = {t["ticket"]: t for t in data["tickets"] if t["run"] == run}
+    ticket_names, groups = load_tickets(library, run, route)
+
+    def step_state(num):
+        row = found.get(num)
+        waits = any(w["step"] == num and w["status"] != "blocked" for w in waiting)
+        return status_of(row, len(ticket_names) if num in parts["Tickets"] else None, waits)
+
+    # The planned stops of this run, in order: [step, group or None, status]
+    run_stops = []
+    for num in order:
+        if num not in stops:
+            continue
+        for g in (groups if num in parts["Tickets"] else [None]):
+            row = found.get(num)
+            if g is not None:
+                own = [tickets.get(t) for t in g[1]]
+                passed = bool(own) and all(t and t["passed"] for t in own)
+                reopened = False
+            elif num in gates:
+                passed = bool(row and row["gates_passed"])
+                reopened = bool(row and row["gates_reopened"])
+            else:
+                passed, reopened = bool(row and row["complete"]), False
+            run_stops.append([num, g, "Passed" if passed else "Reopened" if reopened else "Not reached"])
+    upcoming = next((x for x in run_stops if x[2] != "Passed"), None)
+    ungrouped = "39" in order and not groups
+    before = order.index("39") if ungrouped else None
+    next_is_unknown = ungrouped and (upcoming is None or order.index(upcoming[0]) > before)
+    if upcoming and not next_is_unknown and upcoming[2] == "Not reached":
+        upcoming[2] = "Next stop"
+
+    states = {num: step_state(num) for num in order[1:]}
+    finished = all(st in ("Run Completed", "Skipped") for st, _ in states.values())
+    states["1"] = ("Run Completed", "Build Complete (without open issues)") if finished else ("WIP", "")
+
+    # Head: progress, now, next stop, waiting for David
+    head = f"{sum(x[2] == 'Passed' for x in run_stops)} of {len(run_stops)} planned stops passed"
+    if ungrouped:
+        head += ", plus the ticket groups, not set yet"
+    out = [f"## Run `{run}` — {names[entry]}", "", f"**{data['project_name']}: {head}**", ""]
+    work = []
+    for num in order[1:]:
+        if num in parts["Tickets"]:
+            work += [f"Step {num}, {names[num]}, ticket {t}" + (" (blocked)" if state == "blocked" else "")
+                     for t in ticket_names if t in tickets and not tickets[t]["ready"]
+                     for state in [tickets[t]["steps"].get(num)] if state in ("in_progress", "blocked")]
+        elif states[num][0].startswith("WIP"):
+            work.append(f"Step {num}, {names[num]}")
+    left = next((n for n in order[1:] if states[n][0] not in ("Run Completed", "Skipped")), None)
+    review = next((x for x in run_stops if x[1] is not None and x[2] == "Next stop"
+                   and group_status(x[1][1], tickets) == "Ready for David"), None)
+    if finished:
+        now = "The run is finished."
+    elif work:
+        now = "; ".join(work) + "."
+    elif review:
+        now = f"{label(review[1])} finished and ready for David."
+    elif left == "50" and left not in found:
+        now = "Between two steps. Step 50 is next, once Mgmt's platform and this product's App 3 are ready."
+    elif left in parts["Tickets"] and tickets:
+        ahead = next((t for t in ticket_names if t not in tickets), None)
+        now = "Between two steps. " + (f"Ticket {ahead} is next." if ahead else "The ticket at work goes on.")
+    else:
+        now = f"Between two steps. Step {left}, {names[left]}, is next."
+    out += [f"**Now:** {now}", ""]
+    if next_is_unknown:
+        out += ["**Next stop:** the first group of tickets, not set yet.", ""]
+    elif upcoming:
+        what = f"{label(upcoming[1])}: David {stops['39']}" if upcoming[1] else f"after Step {upcoming[0]}: David {stops[upcoming[0]]}"
+        out += [f"**Next stop:** {what}.", ""]
+    asks = []
+    for w in waiting:
+        reason = re.sub(r"(?i)^waiting for david:?\s*", "", plain((w["notes"] or "").strip().splitlines()[0])) \
+            if re.match(r"(?i)\s*waiting for david", w["notes"] or "") else plain(w["blockers"])
+        asks.append(f"Step {w['step']}{', ticket ' + w['ticket'] if w['ticket'] else ''}: "
+                    + (reason or "the step is blocked"))
+    if review:
+        asks.append(f"the review of {label(review[1])[0].lower() + label(review[1])[1:]}")
+    out += ["**Waiting for David:** " + ("; ".join(asks) if asks else "nothing") + ".", ""]
+    out[-2] = out[-2].replace("..", ".") if not out[-2].endswith("...") else out[-2]
+
+    # The table
+    if route != "client-template" and e["app_number"] != 5:
+        out += ["Steps 47 and 48 run in App 3's own run, and Step 49 in Mgmt's.", ""]
+    out += ["| Step | Name | Status | Result |", "|---|---|---|---|"]
+    number = 0
+
+    def stop_line(x):
+        nonlocal number
+        number += 1
+        out.append(table_line("🛑", f"**STOP {number}: David {stops[x[0]]}**", f"**{x[2]}**", ""))
+
+    for key in ("A", "B", "C", "D", "E", "FG"):
+        own = [s[0] for s in steps if s[2] in key]
+        used = [n for n in order if n in own]
+        done = [states[n][0] in ("Run Completed", "Skipped") for n in used]
+        idle = [states[n][0] == "Not started" for n in used]
+        phase_state = "Not required" if not used else "Finished" if all(done) else "Not started" if all(idle) else "WIP"
+        title = f"Phase{'s' * (len(key) > 1)} {' and '.join(key)} — {', '.join(phases[k] for k in key)}"
+        out.append(table_line("", f"**{title}**", f"**{phase_state}**", ""))
+        for num in used:
+            out.append(table_line(num, names[num] + (" (Gate)" if num in gates else ""), *states[num]))
+            if num not in parts["Tickets"]:
+                for x in run_stops:
+                    if x[0] == num:
+                        stop_line(x)
+        if key == "E" and used:
+            for x in run_stops:
+                if x[1] is not None:
+                    text = label(x[1]) + (f": {x[1][2]}" if x[1][2] else "")
+                    out.append(table_line("", text, group_status(x[1][1], tickets), ""))
+                    stop_line(x)
+            if ungrouped:
+                out.append(table_line("🛑", f"**One STOP for each group of tickets: David {stops['39']}**",
+                                      "**Not set yet**", ""))
+        out += [table_line(n, names[n], "Not required", "") for n in own if n not in order]
+    out.append("")
+    return out
 
 
 def build(data, library):
-    steps = load_steps()
-    parts, routes = load_routes({s[0] for s in steps})
-    gates = load_gates()
-    names = {s[0]: s[1] for s in steps}
+    steps, phases = load_steps()
+    known = {s[0] for s in steps}
+    parts, routes = load_routes(known)
+    gates, stops = load_gates(), load_stops(known)
     out = [f"# {data['project_name']} — Devlog", "",
-           "Where each PDLF step of this project stands. It is made from the PDLF ledger every time a step's state "
-           "changes, so it is never edited by hand.", "",
-           "| Word | Meaning |", "|---|---|",
-           "| Required, Not required | Whether this run needs the step |",
-           "| Gate | The step ends with David's yes or no |",
-           "| WIP | Work on the step is going on now |",
-           "| Run Completed | The step has been run |",
-           "| Build Complete | The step's work is finished, with or without open issues |",
-           "| To run again | The step was run, and a later change needs it once more |", ""]
+           "Where this project stands in PDLF. It is made from the PDLF ledger every time a step's state changes, so it "
+           "is never edited by hand.", ""]
     if not data["entries"]:
         out += ["No run has started yet.", ""]
     for e in data["entries"]:
-        run, entry = e["run"], str(int(e["step"]))
-        record = e["record"] or {}
-        route = record.get("route")
-        if route not in routes:  # an entry record made before the routes were named
-            route = {"2": "application", "3": "application", "6": "release", "7": "client-template",
-                     "8": "management-app"}.get(entry, "feature")
-        need = required_steps(route, e["app_number"], parts, routes) | {"1", entry}
-        found = {(str(int(r["step_number"])) if r["step_number"].isdigit() else r["step_number"]): r
-                 for r in data["steps"] if r["run"] == run}
-        tickets = ticket_total(library, run)
-        table, finished, wip = [], True, []
-        for num, name, phase in steps:
-            if num not in need:
-                table.append((num, name, phase, "Not required", "", "", ""))
-                continue
-            row = found.get(num)
-            total = tickets if num in parts["Tickets"] else None
-            status, result = status_of(row, total)
-            if num != "1":
-                finished = finished and status in ("Run Completed", "Skipped")
-                if status.startswith("WIP"):
-                    wip.append(f"Step {num}, {name}")
-            table.append((num, name, phase, "Required", gate_of(num, row, gates, total), status, result))
-        table[0] = table[0][:5] + (("Run Completed", "Build Complete (without open issues)") if finished else ("WIP", ""))
-        now = "finished" if finished else ("now at " + "; ".join(wip) if wip else "between two steps")
-        out += [f"## Run `{run}` — {names[entry]}", "", f"**{now[0].upper() + now[1:]}.**", ""]
-        if route != "client-template" and e["app_number"] != 5:
-            out += ["Steps 47 and 48 run in App 3's own run, and Step 49 in Mgmt's.", ""]
-        out += ["| Step | Name | Phase | Required | Gate | Status | Result |", "|---|---|---|---|---|---|---|"]
-        out += ["| " + " | ".join(r) + " |" for r in table]
-        out.append("")
+        out += build_run(e, data, library, steps, phases, parts, routes, gates, stops)
+    out += ["## The words", "",
+            "| Word | Meaning |", "|---|---|",
+            "| 🛑 STOP | A planned stop: Claude works by itself from one to the next |",
+            "| Gate | The step ends with David's yes or no |",
+            "| WIP | Work in progress |",
+            "| Run Completed | The step has been run |",
+            "| Build Complete | The step's work is finished, with or without open issues |",
+            "| To run again | The step was run, and a later change needs it once more |",
+            "| Not required | This run does not need the step |", ""]
     return "\n".join(out)
 
 

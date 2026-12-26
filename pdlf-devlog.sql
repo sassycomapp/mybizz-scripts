@@ -30,7 +30,18 @@ SELECT json_build_object(
   'project_name', (SELECT project_name FROM projects WHERE slug = :'slug'),
   'entries', (SELECT coalesce(json_agg(json_build_object('run', run, 'step', step_number, 'app_number', app_number,
                 'record', inputs_used) ORDER BY id), '[]'::json) FROM live WHERE step_number ~ '^(0[2-9]|10)$'),
-  'steps', (SELECT coalesce(json_agg(per_step), '[]'::json) FROM per_step)
+  'steps', (SELECT coalesce(json_agg(per_step), '[]'::json) FROM per_step),
+  'tickets', (SELECT coalesce(json_agg(x), '[]'::json) FROM (
+      SELECT l.run, l.ticket,
+        json_object_agg(l.step_number, l.status) AS steps,
+        bool_or(l.step_number = '39' AND r.gate_open) AS passed,
+        bool_or(l.step_number = '39' AND l.status = 'in_progress'
+                AND coalesce(l.notes_for_next_session, '') ILIKE 'Ready for the group review%') AS ready
+      FROM live l JOIN row_state r ON r.id = l.id WHERE l.ticket <> '' GROUP BY l.run, l.ticket) x),
+  'waiting', (SELECT coalesce(json_agg(json_build_object('run', run, 'step', step_number, 'ticket', ticket,
+                'status', status, 'notes', notes_for_next_session, 'blockers', blockers) ORDER BY id), '[]'::json)
+              FROM live WHERE status = 'blocked'
+                OR (status IN ('in_progress', 'pending') AND notes_for_next_session ILIKE 'Waiting for David%'))
 );
 \o
 \echo ledger read for the devlog
