@@ -84,10 +84,11 @@ fi
 git push -q -u origin "$BRANCH" || stop "GitHub refused the push of $NAME; the work is committed here"
 [ "$(git rev-parse HEAD)" = "$(git rev-parse "$UP")" ] || stop "$NAME is not level with GitHub"
 
-# The search index follows the project library, as commit-all does for every repository.
+# The words of the project library can be searched at once. Search by meaning needs a key that an agent never
+# holds, so the next commit-all adds it.
 if [ "$NAME" = "$SLUG-project-library" ]; then
   PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
-  if gbrain sync --source "$NAME" --no-pull --exclude 'obsolete/**' --exclude '**/obsolete/**' >/dev/null 2>&1; then
+  if gbrain sync --source "$NAME" --no-pull --no-embed --exclude 'obsolete/**' --exclude '**/obsolete/**' >/dev/null 2>&1; then
     DONE="$DONE, search updated"
   else
     DONE="$DONE; the search index was NOT updated (the next commit-all does it)"
