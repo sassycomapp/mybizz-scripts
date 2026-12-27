@@ -51,6 +51,12 @@ if [ "$MSG" = "--pull" ]; then
   exit 0
 fi
 
+# A prepared change for another repository is put in place before the step that made it is saved.
+if [ "$NAME" = "$SLUG-project-library" ]; then
+  HELD=$(find . -path '*/outside/*' -type f -not -path './.git/*' | head -3)
+  [ -z "$HELD" ] || stop "a prepared change is not yet in place: $HELD"
+fi
+
 # Everything changed is staged, except the empty stand-ins that Claude Code's sandbox puts in a folder.
 git reset -q
 git add -u || stop "the changes cannot be staged"
