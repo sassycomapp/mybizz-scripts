@@ -10,7 +10,8 @@ DOCUMENT is a path (C:\\... or /mnt/c/...) or source-id:page-name.
 Links from a document are read from the file itself, which is the source of truth, and each is compared with GBrain.
 Links to a document come from GBrain, asked once per repository's own view so that no repository is hidden.
 The kind of a link is the bold word that starts its line in the section "Links" (Governs, Uses, Built from,
-Tested by, Varies); a link under the heading "Depends on" is "uses"; any other link is "mentions".
+Tested by, Varies); a link under the heading "Depends on", or on a line that starts with it in bold, is "uses";
+any other link is "mentions".
 It must run where the gbrain command works. If GBrain cannot be read it stops with an error, never with an empty list."""
 import argparse, importlib.util, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -80,7 +81,8 @@ class Library:
             if line.startswith("#"):
                 heading = line.lstrip("#").strip().lower()
                 continue
-            kind = "uses" if heading == "depends on" else "mentions"
+            depends = heading == "depends on" or re.match(r"^\s*[-*]\s+\*\*Depends on:?\*\*", line)
+            kind = "uses" if depends else "mentions"
             label = re.match(r"^\s*[-*]\s+\*\*([^*:]+):?\*\*", line) if heading == "links" else None
             if label:
                 word = label.group(1).strip().lower()
