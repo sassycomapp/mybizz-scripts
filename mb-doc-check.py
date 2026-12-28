@@ -124,6 +124,57 @@ def unread_name(path: str, top: str) -> str:
     return os.path.basename(os.path.dirname(path)) + "-" + parts[-1].lower()
 
 
+# Every document ends with a section "## Links" that gives its links by kind and its topics. The standard is
+# adr-document-frontmatter-and-identity (project-library-global). The kinds and topics here are the ones it sets.
+LINK_KINDS = ("governs", "uses", "built from", "tested by", "varies")
+TOPICS = ("bookings", "contacts", "payments", "messages", "website pages", "AI and voice", "media", "reports", "database",
+          "screens", "languages", "access and roles", "security", "outside services", "hosting", "testing",
+          "personal data and law", "marketing", "business", "PDLF", "documents")
+# The files that carry no Links section, matched on "source-id/path/of/file.md".
+NO_LINKS_SECTION = re.compile(
+    r"/(?:README|AGENTS|CLAUDE|SKILL|DESIGN|screens|application-schema|schema-migration-log|pol-INDEX|loop)\.md$"
+    r"|/docs-local/GLOSSARY\.md$|-prompt\.md$|google-flow-prompts|/\.|/docs/agents/|/docs-local/design/|/archify/output/"
+    r"|/(?:sessions|facts|wip|planned-work|pdlf-outputs|desktop|claude-files|access-info|templates-local|pre-project"
+    r"|prompts-local|skills-local|rules-cupcake-global|assets-local|reference-platform-local|creative)/"
+    r"|/marketing/(?:scripts|distribution|brand-assets)/|/legal-local/legal-policies|/guides-local/(?:client-|faq)"
+    r"|client-service-agreement|data-processing-agreement|saas-tos|fda-legal-policies|stripe-client-notices"
+    r"|^pdlf/app-factory/.*-(?:reference|explainer|test-spec|learnings|placeholder)\.md$|^(mb-[a-z-]+)/\1\.md$")
+
+
+def links_fault(text: str, is_new: bool) -> str:
+    """What is wrong with the Links section, or ''. A missing section is a fault only in a new document."""
+    code = protected_ranges(text)
+    lines, pos = [], 0
+    for ln in text.split("\n"):
+        lines.append("" if _in(code, pos) else ln)
+        pos += len(ln) + 1
+    starts = [i for i, ln in enumerate(lines) if re.match(r"##\s+links\s*$", ln, re.I)]
+    if not starts:
+        return "a new document ends with a section '## Links' that gives its links and topics" if is_new else ""
+    if len(starts) > 1:
+        return "it has more than one section '## Links'"
+    topics = []
+    for ln in lines[starts[0] + 1:]:
+        if ln.startswith("#"):
+            break
+        label = re.match(r"\s*[-*]\s+\*\*([^*:]+):?\*\*(.*)", ln)
+        if not label:
+            continue
+        word = label.group(1).strip()
+        if word.lower() == "topics":
+            topics = [t.strip(" .\r") for t in label.group(2).split(";") if t.strip(" .\r")]
+        elif word.lower() not in LINK_KINDS:
+            return "'%s' is not a kind of link; the kinds are: %s" % (word, ", ".join(LINK_KINDS))
+    if not topics:
+        return "its Links section has no line '- **Topics:**'"
+    unknown = [t for t in topics if t not in TOPICS]
+    if unknown:
+        return "'%s' is not a topic; the topics are: %s" % (unknown[0], "; ".join(TOPICS))
+    if len(topics) > 4:
+        return "it has %d topics; the most is four" % len(topics)
+    return ""
+
+
 def rel(p: str, root: str) -> str:
     try:
         return os.path.relpath(p, root)
@@ -167,9 +218,10 @@ class SourceMap:
     """source-id <-> folder, read from mb-doc-check.sources (next to the script) or $MB_DOC_CHECK_SOURCES.
     One line per source:  source-id = /mnt/c/path/to/repo   (# starts a comment)."""
 
-    def __init__(self, mapping=None, paths="relative", eol="keep"):
+    def __init__(self, mapping=None, paths="relative", eol="keep", links=False):
         self.paths = paths if paths in ("relative", "absolute") else "relative"
         self.eol = eol if eol in ("keep", "lf") else "keep"
+        self.links = links          # whether the Links section is checked
         self.by_id = {}
         for sid, path in (mapping or {}).items():
             self.by_id[sid] = os.path.abspath(path)
@@ -178,7 +230,7 @@ class SourceMap:
     @classmethod
     def load(cls):
         path = os.environ.get("MB_DOC_CHECK_SOURCES") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "mb-doc-check.sources")
-        mapping, paths, eol = {}, "relative", "keep"
+        mapping, paths, eol, links = {}, "relative", "keep", False
         if os.path.exists(path):
             for line in open(path, encoding="utf-8"):
                 line = line.split("#", 1)[0].strip()
@@ -188,9 +240,11 @@ class SourceMap:
                         paths = p.strip().lower()
                     elif sid.strip() == "@eol":
                         eol = p.strip().lower()
+                    elif sid.strip() == "@links":
+                        links = p.strip().lower() == "required"
                     else:
                         mapping[sid.strip()] = win_to_wsl(p.strip())
-        return cls(mapping, paths, eol)
+        return cls(mapping, paths, eol, links)
 
     def knows(self, sid: str) -> bool:
         return sid in self.by_id
@@ -1357,6 +1411,14 @@ def run_hook(top: str, extra_roots, dry=False, delete_ok=False):
         want = unread_name(p, top) if top in SOURCES.by_id.values() else ""
         if want and os.path.exists(p):
             rep.blocks.append((p, 0, "", "GBrain skips names like this one. Rename it to '%s'" % want))
+    sid = SOURCES.source_of(top) if SOURCES.links else None
+    for p in targets if sid else ():
+        if NO_LINKS_SECTION.search(sid + "/" + os.path.relpath(p, SOURCES.by_id[sid]).replace(os.sep, "/")):
+            continue
+        fault = links_fault(_dec(read_bytes(p)), p in brand_new)
+        before = old.text(old_path_of.get(p) or p)
+        if fault and not (before and links_fault(before, False) == fault):
+            rep.blocks.append((p, 0, "", fault + ". The rule: adr-document-frontmatter-and-identity, The Links section"))
     for p, why in fm_broken:
         rep.blocks.append((p, 0, "", "its frontmatter is broken (%s); GBrain cannot read it" % why))
 

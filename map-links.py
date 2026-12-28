@@ -4,6 +4,7 @@
   python3 /mnt/c/mybizz/scripts/map-links.py DOCUMENT              links from it and links to it
   python3 /mnt/c/mybizz/scripts/map-links.py DOCUMENT --depth 2    also the links of the documents it links to
   python3 /mnt/c/mybizz/scripts/map-links.py DOCUMENT --kind governs
+  python3 /mnt/c/mybizz/scripts/map-links.py DOCUMENT --used-by    which projects use a shared item
 
 DOCUMENT is a path (C:\\... or /mnt/c/...) or source-id:page-name.
 
@@ -12,7 +13,11 @@ Links to a document come from GBrain, asked once per repository's own view so th
 The kind of a link is the bold word that starts its line in the section "Links" (Governs, Uses, Built from,
 Tested by, Varies); a link under the heading "Depends on", or on a line that starts with it in bold, is "uses";
 any other link is "mentions".
-It must run where the gbrain command works. If GBrain cannot be read it stops with an error, never with an empty list."""
+--used-by reads the files only. Which project uses a feature comes from the feature register. A project uses a rule when
+one of its documents links to the rule, or when it uses a feature that links to it. Every project runs the PDLF steps, so
+an item a step uses is used by every project. A link that only mentions the item is marked "mentions only".
+Records (step outputs, session pages, planned work, working files) are left out.
+Without --used-by it must run where the gbrain command works. If GBrain cannot be read it stops with an error, never with an empty list."""
 import argparse, importlib.util, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -22,6 +27,10 @@ STORED = re.compile(r"\[\[\[?([a-z0-9][a-z0-9-]*):([^|\]#\n]+?)\\?(?:#[^|\]]*)?(
 UNSAVED = re.compile(r"\[\[(?!\[)([^\]:\n]+)\]\]")
 CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
 LIMIT = 60
+REGISTER = ("default", "docs-platform/project-suite-scope/mybizz-feature-register")
+FEATURE = re.compile(r"^shared-features/shared-f-(\d{3})/")
+RECORDS = re.compile(r"(^|/)(pdlf-outputs|sessions|planned-work|wip)/|^desktop/")
+PROJECT = "-project-library"
 
 
 def doc_check():
@@ -129,13 +138,96 @@ def report(library, page, kind):
     return "\n".join(out), [t for t, v in links.items() if kind in (None, v) and t in library.pages]
 
 
+def register_use(library):
+    """{feature number: {project: [(part, mark)]}} from the feature register, the one home of this fact."""
+    if REGISTER not in library.pages:
+        stop("the feature register was not found: " + name(REGISTER))
+    with open(library.pages[REGISTER], encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    use, columns = {}, []
+    for line in lines:
+        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.lstrip().startswith("|") else []
+        if cells and cells[0].startswith("No."):
+            columns = cells
+            continue
+        number = re.match(r"^f-(\d{3})(\.\d+)?", cells[0]) if cells else None
+        for column, mark in zip(columns, cells) if number else ():
+            if re.match(r"^mb-\d", column) and mark:
+                if mark not in ("✔", "A"):
+                    stop(f"the feature register holds a mark that is not ✔ or A: {cells[0]}, {column}, {mark}")
+                use.setdefault(number[1], {}).setdefault(column, []).append((number[2] or "", mark))
+    if not use:
+        stop("the feature register could not be read: no feature with a project was found")
+    return use
+
+
+def used_by(library, page):
+    """What uses a document: {projects: {project: [reasons]}, steps, features, shared}, from the files."""
+    use = register_use(library)
+    projects, steps, features, shared = {}, {}, {}, {}
+    everyone = sorted({p for row in use.values() for p in row})
+    own = FEATURE.match(page[1]) if page[0] == "default" else None
+    for project, parts in sorted(use.get(own[1], {}).items()) if own else ():
+        whole = "" if [p for p, _m in parts] == [""] else " parts " + ", ".join(f"f-{own[1]}{p}" for p, _m in parts if p)
+        adapts = " (adapts it)" if any(m == "A" for _p, m in parts) else ""
+        projects[project] = [f"the register: uses f-{own[1]}{whole}{adapts}"]
+    others = [p for p in library.pages if p not in (page, REGISTER) and not RECORDS.search(p[1])]
+    with ThreadPoolExecutor(8) as pool:
+        kinds = pool.map(lambda p: library.read(p)[0].get(page), others)
+    for source, kind in zip(others, kinds):
+        if not kind:
+            continue
+        feature = FEATURE.match(source[1]) if source[0] == "default" else None
+        if source[0].endswith(PROJECT):
+            projects.setdefault(source[0][:-len(PROJECT)], []).append(f"{kind}: {source[1]}")
+        elif feature:
+            if not own or feature[1] != own[1]:
+                features.setdefault("f-" + feature[1], set()).add(kind)
+        elif source[0] == "pdlf" and source[1].startswith("app-factory/"):
+            steps.setdefault(source[1].split("/")[-1].split("-")[0], set()).add(kind)
+        else:
+            shared[name(source)] = {kind}
+    only = lambda kinds: " (mentions only)" if kinds == {"mentions"} else ""
+    if not own:
+        through = {}
+        for feature, kinds in sorted(features.items()):
+            for project in use.get(feature[2:], {}):
+                through.setdefault(project, []).append(feature + only(kinds))
+        for project, names in through.items():
+            projects.setdefault(project, []).insert(0, "through " + ", ".join(names))
+    if any(kinds != {"mentions"} for kinds in steps.values()):
+        for project in everyone:
+            projects.setdefault(project, []).append("through the PDLF steps, which every project runs")
+    mark = lambda group: [key + only(kinds) for key, kinds in sorted(group.items())]
+    return {"projects": projects, "steps": mark(steps), "features": mark(features), "shared": mark(shared)}
+
+
+def used_by_report(library, page):
+    found = used_by(library, page)
+    out = [f"\n== {name(page)}", f"   file: {library.pages[page]}", "   used by these projects:"]
+    for project, reasons in sorted(found["projects"].items()):
+        out += [f"     {project}"] + [f"       {reason}" for reason in reasons]
+    if not found["projects"]:
+        out.append("     none: no project, feature in use or PDLF step leads to it")
+    for title, key in (("features", "features"), ("PDLF steps", "steps"), ("other shared documents", "shared")):
+        if found[key]:
+            out.append(f"   {title} that link to it: " + ", ".join(found[key]))
+    return "\n".join(out)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("document")
     parser.add_argument("--depth", type=int, default=1, choices=(1, 2, 3))
     parser.add_argument("--kind", choices=KINDS + ("mentions",))
+    parser.add_argument("--used-by", action="store_true")
     args = parser.parse_args()
+    if args.used_by and (args.kind or args.depth != 1):
+        parser.error("--used-by is asked on its own, without --kind or --depth")
     library = Library()
+    if args.used_by:
+        print(used_by_report(library, library.find(args.document)))
+        return
     level, seen = [library.find(args.document)], set()
     for _ in range(args.depth):
         level = [p for p in dict.fromkeys(level) if p not in seen]
