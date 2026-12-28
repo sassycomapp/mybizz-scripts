@@ -111,6 +111,19 @@ def is_md(path: str) -> bool:
     return path.lower().endswith(".md")
 
 
+# GBrain skips schema.md, README.md, index.md, log.md and RESOLVER.md. A new document may not carry one of these names,
+# in capitals or not, so that one rule holds everywhere. A file in a hidden folder is never read under any name and is left alone.
+UNREAD_NAMES = {"schema.md", "readme.md", "index.md", "log.md", "resolver.md"}
+
+
+def unread_name(path: str, top: str) -> str:
+    """The name the document must have instead, or '' when its name is fine."""
+    parts = os.path.relpath(path, top).split(os.sep)
+    if parts[-1].lower() not in UNREAD_NAMES or any(x.startswith(".") for x in parts):
+        return ""
+    return os.path.basename(os.path.dirname(path)) + "-" + parts[-1].lower()
+
+
 def rel(p: str, root: str) -> str:
     try:
         return os.path.relpath(p, root)
@@ -1340,6 +1353,10 @@ def run_hook(top: str, extra_roots, dry=False, delete_ok=False):
         x = old.id.get(a)
         rep.blocks.append((a, 0, "", "UNCLEAR"))
         rep.notes.append(("unclear", a, x, links, [p for p in brand_new]))
+    for p in sorted(added):
+        want = unread_name(p, top) if top in SOURCES.by_id.values() else ""
+        if want and os.path.exists(p):
+            rep.blocks.append((p, 0, "", "GBrain skips names like this one. Rename it to '%s'" % want))
     for p, why in fm_broken:
         rep.blocks.append((p, 0, "", "its frontmatter is broken (%s); GBrain cannot read it" % why))
 
