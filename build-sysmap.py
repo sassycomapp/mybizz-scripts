@@ -43,7 +43,7 @@ HEAD = """# Mybizz Division: System Map
 NAMED = {"docmap": "mybizz-os-docs:os-reference-docs/docmap", "catalogue": "mybizz-os-docs:os-reference-docs/skills-catalog",
          "a01": "pdlf:app-factory/phase-a-init/a01-config", "discipline": "pdlf:pdlf-library/specifications-local/spec-execution-discipline",
          "ledger": "pdlf:pdlf-library/specifications-local/spec-postgres-ledger",
-         "manager": "mybizz-config-docs:mb-systems-manager/systems-manager-reference",
+         "manager": "pdlf:pdlf-library/systems-manager/systems-manager-reference",
          "structure": "mybizz-os-docs:os-reference-docs/mybizz-structure", "projects": "mybizz-os-docs:os-reference-docs/projects-explainer",
          "linking": "mybizz-os-docs:os-reference-docs/documentation-linking-explainer", "tests": "default:test-suite/ts-method",
          "screens": "default:docs-platform/mo-ui-production"}
@@ -157,8 +157,9 @@ def main():
         print("OUT OF DATE: run it with --write")
         sys.exit(1)
     builder.read_by = {}
+    text = builder.text(datetime.date.today().isoformat())      # before the file is opened: it holds the map's own code
     with open(MAP, "w", encoding="utf-8", newline="\n") as f:
-        f.write(builder.text(datetime.date.today().isoformat()))
+        f.write(text)
     print(f"written: {len(builder.steps)} steps")
 
 
