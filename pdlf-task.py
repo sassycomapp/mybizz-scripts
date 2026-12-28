@@ -77,7 +77,7 @@ def step(data):
 
 
 def caller(command, path):
-    """(who runs this command, which kind of agent) from the record: 'session' or 'session/agent'."""
+    """(who runs this command, which kind of agent, since when) from the record: 'session' or 'session/agent'."""
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not re.fullmatch(r"[\w-]+", session):
         raise ct.CannotRun("this command runs only inside a Claude Code session")
@@ -107,14 +107,14 @@ def caller(command, path):
     else:
         raise ct.CannotRun("the session's record does not show who runs this command")
     if "/subagents/" not in record:
-        return session, "main"
+        return session, "main", moment
     meta = record[:-len(".jsonl")] + ".meta.json"
     kind = json.load(open(meta, encoding="utf-8")).get("agentType", "") if os.path.exists(meta) else ""
-    return f"{session}/{os.path.basename(record)[len('agent-'):-len('.jsonl')]}", kind
+    return f"{session}/{os.path.basename(record)[len('agent-'):-len('.jsonl')]}", kind, moment
 
 
 def manager_only(command, path):
-    who, kind = caller(command, path)
+    who, kind, _moment = caller(command, path)
     if kind != MANAGER:
         raise Refused(f"only the Systems Manager records this; the caller is {kind or 'unknown'}")
     return who
@@ -168,7 +168,7 @@ def do_sheet(path):
         raise Refused("the job sheet is not complete:\n   " + "\n   ".join(wrong))
     row(sheet)
     sql(f"UPDATE tasks SET sheet = {q(os.path.abspath(path))}, sheet_hash = {q(file_hash(path))} WHERE {where(sheet)};")
-    print("RECORDED: the job sheet")
+    print(f"RECORDED: the job sheet of Step {step(sheet)}, task {sheet['task']}")
 
 
 def do_start(path):
@@ -178,11 +178,11 @@ def do_start(path):
         raise Refused("the task has no recorded job sheet and cannot start")
     if task["hash"] != file_hash(path):
         raise Refused("the job sheet is not the one the Systems Manager recorded")
-    who, _kind = caller("start", path)
+    who, _kind, moment = caller("start", path)         # the record's own clock: what is sent together with the start counts
     if task["status"] == "in_progress" and task["session"] == who:
         print("the task is already under way in this session")
         return
-    sql(f"UPDATE tasks SET status = 'in_progress', session = {q(who)}, started_at = now(), evidence_at = NULL, method_at = NULL, quality_at = NULL "
+    sql(f"UPDATE tasks SET status = 'in_progress', session = {q(who)}, started_at = {q(moment)}, evidence_at = NULL, method_at = NULL, quality_at = NULL "
         f"WHERE {where(sheet)};")
     print(f"STARTED: Step {step(sheet)}, task {sheet['task']}, in session {who}")
 
@@ -214,13 +214,16 @@ def do_check(path):
 
 def do_pass(kind, path, verdict_path):
     sheet, task = live(path)
-    who, agent = caller(kind, path)
+    who, agent, _moment = caller(kind, path)
     if kind == "method" and agent != MANAGER:
         raise Refused(f"only the Systems Manager passes the method; the caller is {agent or 'unknown'}")
     if kind == "quality" and agent == MANAGER:
         raise Refused("the Systems Manager does not pass the quality")
     if same_family(who, task["session"], sheet):
         raise Refused("the session that did the work, and its helpers, cannot pass that work")
+    checked = sql(f"SELECT coalesce(evidence_hash, '') FROM tasks WHERE {where(sheet)} AND evidence_at IS NOT NULL;")
+    if not checked or checked[0][0] != ct.fingerprint(sheet):
+        raise Refused("the evidence check has not passed on this content; it comes before the passes")
     verdict = yaml.safe_load(ct.text_of(verdict_path)) or {}
     if "findings" not in verdict:
         raise Refused("the verdict does not state its findings")
@@ -258,7 +261,8 @@ def do_close(path):
 def do_show(project, run, number=None):
     data = {"project": project, "run": run, "step": number or "0"}
     for line in sql("SELECT step_number, ticket, task_no, title, status, CASE WHEN sheet_hash IS NULL THEN 'no job sheet' ELSE 'job sheet' END, "
-                    "'evidence ' || (evidence_at IS NOT NULL), 'method ' || (method_at IS NOT NULL), 'quality ' || (quality_at IS NOT NULL), coalesce('released: ' || release_reason, '') "
+                    "'evidence ' || (evidence_at IS NOT NULL), 'method ' || (method_at IS NOT NULL), 'quality ' || (quality_at IS NOT NULL), coalesce('released: ' || release_reason, ''), "
+                    "coalesce('session ' || session || ' since ' || to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), '') "
                     f"FROM tasks WHERE project_slug = {q(project)} AND run = {q(run)} AND status <> 'superseded'"
                     + (f" AND step_number = {q(step(data))}" if number else "") + " ORDER BY step_number, ticket, task_no;"):
         print(" | ".join(c for c in line if c))

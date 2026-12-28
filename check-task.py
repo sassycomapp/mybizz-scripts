@@ -174,6 +174,8 @@ class Record:
                 except ValueError:
                     continue
                 if entry.get("type") == "system" and entry.get("subtype") == "compact_boundary":
+                    if since and entry.get("timestamp", "") < since:      # cleared before the task began
+                        continue
                     self.parts.append({"seen": [], "writes": {}})
                     continue
                 content = (entry.get("message") or {}).get("content")
