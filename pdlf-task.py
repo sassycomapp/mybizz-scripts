@@ -9,6 +9,10 @@
   python3 /mnt/c/mybizz/scripts/pdlf-task.py quality SHEET VERDICT    the orchestrator's pass
   python3 /mnt/c/mybizz/scripts/pdlf-task.py close SHEET      closes the task, after checking everything again
   python3 /mnt/c/mybizz/scripts/pdlf-task.py show PROJECT RUN [STEP]  the tasks and where they stand
+  python3 /mnt/c/mybizz/scripts/pdlf-task.py progress PROJECT         writes the project's step progress log
+
+Every command that records something also writes the step progress log, {project}-project-library/step-progress-log.md: the
+tasks of the step under way, for David to read. It is a view of the ledger; nothing reads it back.
 
 A map is a YAML file: project, run, step, ticket (build loop only), tasks: [{task: 1, title: ..}, ..].
 A verdict is a YAML file: findings: [..] (empty for a pass), answers: [{look: .., answer: .., source: ..}], one answer for
@@ -268,6 +272,74 @@ def do_show(project, run, number=None):
         print(" | ".join(c for c in line if c))
 
 
+def standing(status, hashed, evidence, method, quality):
+    """Where a task stands, in David's words."""
+    if status == "complete":
+        return "✅ Done"
+    if status == "pending":
+        return "⬜ Next: its job sheet is ready" if hashed == "t" else "⬜ To do"
+    if quality == "t" and method == "t":
+        return "🔄 Checked, being closed"
+    return "🔄 Finished, being checked" if evidence == "t" else "🔄 Being done"
+
+
+def do_progress(project):
+    """Writes the tasks of the step the project last moved in. Returns the file, or nothing where there is none to write."""
+    test = os.environ.get("MB_LEDGER_TEST")
+    home = os.environ.get("MB_PROGRESS_HOME") if test else None
+    if not re.fullmatch(r"[a-z0-9-]+", project) or (test and not home):
+        return None                                                     # a test never writes in a real project
+    library = home or f"/mnt/c/dev/dev-{project}/{project}-project-library"
+    latest = sql(f"SELECT run, step_number FROM tasks WHERE project_slug = {q(project)} AND status <> 'superseded' "
+                 "ORDER BY greatest(created_at, started_at, completed_at) DESC, id DESC LIMIT 1;")
+    if not latest or not os.path.isdir(library):
+        return None
+    run, number = latest[0]
+    found = sql("SELECT ticket, task_no, status, sheet_hash IS NOT NULL, evidence_at IS NOT NULL, method_at IS NOT NULL, quality_at IS NOT NULL, "
+                "coalesce(to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+00:00\"'), ''), title FROM tasks "
+                f"WHERE project_slug = {q(project)} AND run = {q(run)} AND step_number = {q(number)} AND status <> 'superseded' ORDER BY ticket, task_no;")
+    day = lambda moment: f"{moment.day} {moment:%B %Y, %H:%M}"
+    lines, tickets = [], number == "39"
+    for ticket, task, status, hashed, evidence_, method, quality, ended, *title in found:
+        when = day(datetime.datetime.fromisoformat(ended).astimezone()) if ended and status == "complete" else ""
+        lines.append((ticket if tickets else task, "/".join(title), standing(status, hashed, evidence_, method, quality), when))
+    if tickets:                                                         # the tickets that have no task yet
+        have = {int(t) for t, *_rest in lines if t.isdigit()}
+        for path in glob.glob(f"{library}/pdlf-tickets/{run}/[0-9]*-f-*.md"):
+            n, name = os.path.basename(path)[:-3].split("-", 1)
+            if n.isdigit() and int(n) not in have:
+                lines.append((n, name, "⬜ To do", ""))
+        lines.sort(key=lambda line: int(line[0]) if line[0].isdigit() else 0)
+    steps = "/mnt/c/pdlf/pdlf-library/pdlf-explainer-docs/pdlf-step-list.md"
+    named = re.search(rf"(?m)^\| {re.escape(number)} \| ([^|]+) \|", ct.text_of(steps)) if os.path.isfile(steps) else None
+    done, word = sum("Done" in line[2] for line in lines), "tickets" if tickets else "tasks"
+    body = [f"# Step {number}" + (f": {named[1].strip()}" if named else ""), "",
+            f"**Where we are:** {done} of {len(lines)} {word} done.  ", "**Progress:** " + "🟩" * round(10 * done / len(lines)) + "⬜" * (10 - round(10 * done / len(lines))) + "  ",
+            f"**Updated:** {day(datetime.datetime.now())}", "",
+            f"| No. | {'Ticket' if tickets else 'Task'} | Status | Finished |", "|---|---|---|---|"]
+    body += [f"| {n} | {title.replace('|', '/')} | {status} | {when} |" for n, title, status, when in lines]
+    body += ["", "This list shows only the step under way, and it is made anew when the next step begins. "
+             "It is made from the PDLF ledger each time a task moves, so it is never edited by hand. "
+             "Every step of the project is in `planned-work\\devlog.md`."]
+    path = f"{library}/step-progress-log.md"
+    old = ct.text_of(path) if os.path.isfile(path) else ""
+    front = re.match(r"(?s)\A---\n.*?\n---\n", old)
+    today = datetime.date.today().isoformat()
+    head = re.sub(r"(?m)^updated:.*$", f'updated: "{today}"', front[0]) if front else f'---\ntitle: "step-progress-log"\nupdated: "{today}"\n---\n'
+    with open(path + ".new", "w", encoding="utf-8", newline="\n") as f:
+        f.write(head + "\n".join(body) + "\n")
+    os.replace(path + ".new", path)
+    return path
+
+
+def refresh(path):
+    """The log is a view: whatever goes wrong with it never changes the result of a command."""
+    try:
+        do_progress(str(yaml.safe_load(ct.text_of(path))["project"]))
+    except Exception as problem:
+        print(f"the step progress log was not written: {problem}")
+
+
 def main():
     given = sys.argv[1:]
     commands = {"map": (do_map, 1), "sheet": (do_sheet, 1), "start": (do_start, 1), "check": (do_check, 1), "close": (do_close, 1),
@@ -275,8 +347,13 @@ def main():
     try:
         if given and given[0] == "show" and len(given) in (3, 4):
             do_show(*given[1:])
+        elif given and given[0] == "progress" and len(given) == 2:
+            print(do_progress(given[1]) or "no tasks, so there is no step progress log to write")
         elif given and given[0] in commands and len(given) == commands[given[0]][1] + 1:
-            commands[given[0]][0](*given[1:])
+            try:
+                commands[given[0]][0](*given[1:])
+            finally:
+                refresh(given[1])
         else:
             print(__doc__)
             sys.exit(2)

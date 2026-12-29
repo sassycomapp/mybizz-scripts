@@ -23,6 +23,8 @@ Every document carries a permanent code in its frontmatter, for example
     1. makes the frontmatter of every committed document complete: title, permanent code and the date
        (updated: "YYYY-MM-DD"). The date becomes today's date only when the document really has something
        to commit (it is new, moved, or anything besides its date line differs from the last commit);
+       It also writes the fields a search uses: type (from the folder), tags (the topics of the Links section)
+       and aliases (the permanent code, beside any name an author added). They never move the date;
     2. finds every document that was renamed or moved, and rewrites the links to it;
     3. writes every link of the committed documents in the standard form (paths recomputed);
     4. turns links to a deleted document into plain words; links follow a document into obsolete/;
@@ -51,6 +53,7 @@ Commands:
   slug-selftest  compare this script's page-name rule with GBrain's own, on your real files
   sources-check  compare mb-doc-check.sources with GBrain's own list of sources
   migrate        one-time: give every document its permanent code (needs --write)
+  fields         give every document its type, tags and aliases (dry run unless --write)
   collisions     list file names that are used by more than one document
   install-hook   put the hook into a repository (never overwrites an existing hook)
 """
@@ -126,7 +129,7 @@ def unread_name(path: str, top: str) -> str:
 
 # Every document ends with a section "## Links" that gives its links by kind and its topics. The standard is
 # adr-document-frontmatter-and-identity (project-library-global). The kinds and topics here are the ones it sets.
-LINK_KINDS = ("governs", "uses", "built from", "tested by", "varies")
+LINK_KINDS = ("governs", "uses", "built from", "tested by", "varies", "implements", "supersedes")
 TOPICS = ("bookings", "contacts", "payments", "messages", "website pages", "AI and voice", "media", "reports", "database",
           "screens", "languages", "access and roles", "security", "outside services", "hosting", "testing",
           "personal data and law", "marketing", "business", "PDLF", "documents")
@@ -139,6 +142,85 @@ NO_LINKS_SECTION = re.compile(
     r"|/marketing/(?:scripts|distribution|brand-assets)/|/legal-local/legal-policies|/guides-local/(?:client-|faq)"
     r"|client-service-agreement|data-processing-agreement|saas-tos|fda-legal-policies|stripe-client-notices"
     r"|^pdlf/app-factory/.*-(?:reference|explainer|test-spec|learnings|placeholder)\.md$|^(mb-[a-z-]+)/\1\.md$")
+
+
+# The type of a document follows from its place, so nobody chooses it. The first line that matches "source-id/path/of/file.md"
+# decides. The list is the one in adr-document-frontmatter-and-identity. GBrain pays an AI to read pages of these types, so
+# none of them may be used: note, meeting, slack, email, calendar-event, source, writing, media, tweet, atom, analysis,
+# article, video, book, original.
+TYPE_RULES = [(re.compile(pattern), kind) for pattern, kind in (
+    (r"/(?:sessions|facts|wip|temp|planned-work|pdlf-outputs|desktop|claude-files|access-info|pre-project|reports-local"
+     r"|creative|rules-cupcake-global-old)/", "record"),
+    (r"/(?:templates-local|prompts-local)/", "template"),
+    (r"/pdlf-tickets/", "ticket"),
+    (r"/(?:shared-features|features)/(?:.*/)?tests\.md$|^pdlf/app-factory/.*-test-spec\.md$|^default/test-suite/", "test"),
+    (r"^default/shared-features/|-project-library/features/", "feature"),
+    (r"^default/anvil-docs/", "manual-page"),
+    (r"^pdlf/app-factory/", "step"),
+    (r"/(?:adr-global|adr-local|os-decisions)/|/adr-[^/]*\.md$", "decision"),
+    (r"/(?:policy-global|policy-local)/", "policy"),
+    (r"/security-global/|^data-mybizz-mgt/security/", "security-rule"),
+    (r"/(?:specifications-global|specifications-local|docs-platform)/", "specification"),
+    (r"/(?:docs-standard-global|docs-standard-local)/", "standard"),
+    (r"/(?:operating-procedures|standard-operating-procedures-local|guides-local)/", "procedure"),
+    (r"^data-mybizz-mgt/business/|/legal-local/", "business"),
+    (r"^data-mybizz-mgt/marketing/", "marketing"),
+    (r"^[a-z0-9-]+-project-library/", "project"),
+    (r"", "system"))]
+# Files read whole by an agent or by nobody; GBrain does not use their fields.
+NO_FIELDS = {"readme.md", "agents.md", "claude.md", "skill.md"}
+OWN_FIELD = re.compile(rb"^(?:type|tags|aliases)\s*:")
+
+
+def type_of(name: str) -> str:
+    """The type of the document "source-id/path/of/file.md"."""
+    return next(kind for pattern, kind in TYPE_RULES if pattern.search(name))
+
+
+def topics_of(text: str) -> list:
+    """The topics of the Links section, or [] when it has none."""
+    code, pos, inside, found = protected_ranges(text), 0, False, []
+    for ln in text.split("\n"):
+        if not _in(code, pos):
+            if ln.startswith("#"):
+                inside = bool(re.match(r"##\s+links\s*$", ln, re.I))
+            label = re.match(r"\s*[-*]\s+\*\*topics:?\*\*(.*)", ln, re.I) if inside else None
+            if label:
+                found = [t.strip(" .\r") for t in label.group(1).split(";")]
+        pos += len(ln) + 1
+    return [t for t in found if t in TOPICS]
+
+
+def set_fields(raw: bytes, path: str) -> bytes:
+    """The document with its type, tags and aliases written after its date. Unchanged when it belongs to no source, has
+    no permanent code, or holds one of the three fields in a form of several lines."""
+    sid = SOURCES.source_of(path)
+    code = read_id(raw)
+    if sid is None or code is None or os.path.basename(path).lower() in NO_FIELDS:
+        return raw
+    bom = raw.startswith(BOM)
+    state, lines, o, c = fm_state(_nobom(raw))
+    inner = lines[o + 1:c]
+    names = []
+    for i, ln in enumerate(inner):
+        if OWN_FIELD.match(ln):
+            if i + 1 < len(inner) and re.match(rb"^(?:[ \t]+\S|-\s)", inner[i + 1]):
+                return raw
+            if ln.startswith(b"aliases"):
+                value = ln.split(b":", 1)[1].decode("utf-8", "replace").strip().strip("[]")
+                names = [n.strip().strip("\"'") for n in value.split(",")]
+    names = [code] + [n for n in dict.fromkeys(names) if n and not ID_RE.match(n)]
+    eol = "\r\n" if lines[o].endswith(b"\r\n") else "\n"
+    topics = topics_of(_nobom(raw).decode("utf-8", "surrogateescape"))
+    place = os.path.relpath(os.path.abspath(path), SOURCES.by_id[sid]).replace(os.sep, "/")
+    fields = ["type: " + type_of(sid + "/" + place)]
+    if topics:
+        fields.append("tags: " + json.dumps(topics))
+    fields.append("aliases: " + json.dumps(names, ensure_ascii=False))
+    kept = [ln for ln in inner if not OWN_FIELD.match(ln)]
+    at = max([i + 1 for i, ln in enumerate(kept) if DOCID_LINE.match(ln) or UPDATED_LINE.match(ln)], default=len(kept))
+    kept[at:at] = [(f + eol).encode("utf-8") for f in fields]
+    return (BOM if bom else b"") + b"".join(lines[: o + 1] + kept + lines[c:])
 
 
 def links_fault(text: str, is_new: bool) -> str:
@@ -479,12 +561,12 @@ def set_updated(raw: bytes, today: str, only_if_missing: bool = False):
 
 
 def strip_date(raw: bytes) -> bytes:
-    """The document with its 'updated' line taken out (only well-formed frontmatter has one)."""
+    """The document without the lines that never move its date: 'updated' and the fields the program writes for GBrain."""
     bom = raw.startswith(BOM)
     state, lines, o, c = fm_state(_nobom(raw))
     if state != "ok":
         return raw
-    inner = [ln for ln in lines[o + 1:c] if not UPDATED_LINE.match(ln)]
+    inner = [ln for ln in lines[o + 1:c] if not UPDATED_LINE.match(ln) and not OWN_FIELD.match(ln)]
     return (BOM if bom else b"") + b"".join(lines[: o + 1] + inner + lines[c:])
 
 
@@ -1390,6 +1472,7 @@ def run_hook(top: str, extra_roots, dry=False, delete_ok=False):
             base = old.blobs[old.sha[op]] if op else None
             disk = read_bytes(path)
             out, stamped = date_decision(out, base, bool(op and op != path), today_str())
+            out = set_fields(out, path)
             if stamped:
                 rep.dated.append(path)                               # the date follows a real change, nothing else
             elif base is not None and out == base and disk != base:
@@ -1672,6 +1755,29 @@ def cmd_migrate(args):
             print(f"  {p}  [{n}]")
     if not args.write:
         print("dry run - nothing was changed. Add --write to do it.")
+    return 0
+
+
+def cmd_fields(args):
+    """Give every document of the sources its type, tags and aliases. The dates stay as they are."""
+    roots = [os.path.abspath(r) for r in args.root] if args.root else list(SOURCES.by_id.values())
+    kinds, changed, plain = collections.Counter(), 0, 0
+    for p in Corpus(roots).live_files:
+        raw = read_bytes(p)
+        new = set_fields(raw, p)
+        got = re.search(rb"^type: (\S+)", new, re.M) if read_id(raw) else None
+        if not got or os.path.basename(p).lower() in NO_FIELDS:
+            plain += 1
+            continue
+        kinds[got.group(1).decode()] += 1
+        if new != raw:
+            changed += 1
+            if args.write:
+                write_bytes(p, new)
+    print(f"fields ({'WRITE' if args.write else 'dry run'})")
+    print(f"documents {'changed' if args.write else 'to change'}: {changed}; left alone (no permanent code yet, or a readme or agent file): {plain}")
+    for kind, n in kinds.most_common():
+        print(f"  {kind:<14}{n}")
     return 0
 
 
@@ -2042,6 +2148,9 @@ def build_parser():
     m = sub.add_parser("migrate", help="one-time: give every document a permanent code")
     m.add_argument("--root", action="append")
     m.add_argument("--write", action="store_true")
+    fi = sub.add_parser("fields", help="give every document its type, tags and aliases")
+    fi.add_argument("--root", action="append")
+    fi.add_argument("--write", action="store_true")
     k = sub.add_parser("collisions", help="file names used more than once")
     k.add_argument("--root", action="append")
     k.add_argument("--all", action="store_true")
@@ -2075,7 +2184,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if os.environ.get("MB_DOC_CHECK_KEEP_SOURCES") != "1":
         SOURCES = SourceMap.load()
-    return {"hook": cmd_hook, "check": cmd_check, "migrate": cmd_migrate, "collisions": cmd_collisions,
+    return {"hook": cmd_hook, "check": cmd_check, "migrate": cmd_migrate, "fields": cmd_fields, "collisions": cmd_collisions,
             "install-hook": cmd_install_hook, "links-report": cmd_links_report, "fix-broken": cmd_fix_broken, "eol": cmd_eol, "sources-check": cmd_sources_check, "rollout": cmd_rollout,
             "slug-selftest": cmd_slug_selftest}[args.cmd](args)
 

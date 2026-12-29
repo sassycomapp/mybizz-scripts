@@ -27,7 +27,7 @@ HEAD = """# Mybizz Division: System Map
 |---|---|---|
 | PDLF | The steps, their order and how each is run and closed | {a01}; {discipline} |
 | The ledger | Where every run, step, task and gate stands. Its lock refuses a start without a job sheet and a close without its passes | {ledger} |
-| The Systems Manager | The task map and the job sheets, and the pass of the method | {manager} |
+| The Agency | The task map from the Controller, the rules from the Librarian, the inspection and release by the QC | {agency} |
 | `project-library-global` | The rules, features, tests and Anvil manuals every product shares | {structure} |
 | The project library | What the product varies, its tickets, and what each step produced | {projects} |
 | Links and GBrain | The way from a task to every document that governs it. The files are the source; GBrain is the index | {linking} |
@@ -43,7 +43,7 @@ HEAD = """# Mybizz Division: System Map
 NAMED = {"docmap": "mybizz-os-docs:os-reference-docs/docmap", "catalogue": "mybizz-os-docs:os-reference-docs/skills-catalog",
          "a01": "pdlf:app-factory/phase-a-init/a01-config", "discipline": "pdlf:pdlf-library/specifications-local/spec-execution-discipline",
          "ledger": "pdlf:pdlf-library/specifications-local/spec-postgres-ledger",
-         "manager": "pdlf:pdlf-library/systems-manager/systems-manager-reference",
+         "agency": "pdlf:pdlf-library/agency/agency-reference",
          "structure": "mybizz-os-docs:os-reference-docs/mybizz-structure", "projects": "mybizz-os-docs:os-reference-docs/projects-explainer",
          "linking": "mybizz-os-docs:os-reference-docs/documentation-linking-explainer", "tests": "default:test-suite/ts-method",
          "screens": "default:docs-platform/mo-ui-production"}
@@ -131,7 +131,7 @@ class Builder:
             following = list(self.steps.values())[last]["path"].split("/")[-2] if last < len(self.steps) else ""
             if following != phase:
                 out.append("\n")
-        out.append("## Links\n\n- **Uses:** " + "; ".join(self.link(NAMED[k]) for k in ("docmap", "catalogue", "manager", "linking", "a01"))
+        out.append("## Links\n\n- **Uses:** " + "; ".join(self.link(NAMED[k]) for k in ("docmap", "catalogue", "agency", "linking", "a01"))
                    + ".\n- **Topics:** PDLF; documents.\n")
         return "".join(out)
 

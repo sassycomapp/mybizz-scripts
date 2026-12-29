@@ -6,12 +6,12 @@
   python3 /mnt/c/mybizz/scripts/map-links.py DOCUMENT --kind governs
   python3 /mnt/c/mybizz/scripts/map-links.py DOCUMENT --used-by    which projects use a shared item
 
-DOCUMENT is a path (C:\\... or /mnt/c/...) or source-id:page-name.
+DOCUMENT is a path (C:\\... or /mnt/c/...), source-id:page-name, or a doc-id (mb-xxxxxxxx).
 
 Links from a document are read from the file itself, which is the source of truth, and each is compared with GBrain.
 Links to a document come from GBrain, asked once per repository's own view so that no repository is hidden.
 The kind of a link is the bold word that starts its line in the section "Links" (Governs, Uses, Built from,
-Tested by, Varies); a link under the heading "Depends on", or on a line that starts with it in bold, is "uses";
+Tested by, Varies, Implements, Supersedes); a link under the heading "Depends on", or on a line that starts with it in bold, is "uses";
 any other link is "mentions".
 --used-by reads the files only. Which project uses a feature comes from the feature register. A project uses a rule when
 one of its documents links to the rule, or when it uses a feature that links to it. Every project runs the PDLF steps, so
@@ -22,7 +22,7 @@ import argparse, importlib.util, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KINDS = ("governs", "uses", "built from", "tested by", "varies")
+KINDS = ("governs", "uses", "built from", "tested by", "varies", "implements", "supersedes")
 STORED = re.compile(r"\[\[\[?([a-z0-9][a-z0-9-]*):([^|\]#\n]+?)\\?(?:#[^|\]]*)?(?:\|[^\]]*)?\]\]")
 UNSAVED = re.compile(r"\[\[(?!\[)([^\]:\n]+)\]\]")
 CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
@@ -71,6 +71,11 @@ class Library:
                 self.pages[(source, self.rules.slugify_path(os.path.relpath(path, root)))] = path
 
     def find(self, name):
+        if self.rules.ID_RE.match(name):
+            held = [p for p, path in self.pages.items() if self.rules.read_id(self.rules.read_bytes(path)) == name]
+            if len(held) != 1:
+                stop(f"{len(held)} documents carry the doc-id {name}")
+            return held[0]
         m = re.match(r"^([a-z0-9][a-z0-9-]+):(?![\\/])(.+)$", name)
         if m:
             page = (m.group(1), m.group(2).lower())
