@@ -13,6 +13,7 @@ Its answer to Claude Code:
 
 cupcake-gate.py --facts   prints the call with its facts and does not call Cupcake
 """
+import glob
 import json
 import os
 import re
@@ -175,7 +176,7 @@ class Facts:
     def __init__(self, cwd):
         self.cwd = cwd or "/"
         self.vars = {"HOME": HOME, "USER": "dev-p", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
-        self.writes, self.reads, self.commands, self.hosts, self.sql = [], [], [], [], []
+        self.writes, self.reads, self.commands, self.hosts, self.sql, self.searches, self.listings = [], [], [], [], [], [], []
 
     def expand(self, text):
         def value(m):
@@ -213,6 +214,12 @@ class Facts:
     def read(self, path):
         if path and path not in ("-", "$()") and "\n" not in path and len(path) < 1000:
             self.reads.append(self.place(path))
+
+    def search(self, folder, names=False):
+        """A search through a folder: of its texts, or of the names of its files only."""
+        parts = str(folder or ".").replace("\\", "/").split("/")
+        plain = parts[:next((i for i, p in enumerate(parts) if re.search(r"[*?\[{]", p)), len(parts))]    # up to the first wildcard
+        (self.listings if names else self.searches).append(self.place("/".join(plain) or ("/" if parts[0] == "" else "."))["path"])
 
     # ---- shell
 
@@ -364,7 +371,9 @@ class Facts:
             for a in plain:
                 self.write(a, "write")
         elif prog in ("sed", "perl") and any(re.match(r"^-[a-zA-Z]*i|^--in-place", a) for a in args):
-            for a in (plain if any(a in ("-e", "-f") for a in args) else plain[1:]):
+            told = [i + 1 for i, a in enumerate(args) if re.match(r"^-[a-zA-Z]*[ef]$", a) or a in ("--expression", "--file")]    # an instruction, no file
+            files = [a for i, a in enumerate(args) if i not in told and not a.startswith("-")]
+            for a in (files if told or any(re.match(r"^--(expression|file)=", a) for a in args) else files[1:]):
                 self.write(a, "write")
         elif prog in ("cp", "mv", "install", "rsync", "ln", "scp"):
             into = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-t", "--target-directory")), None)
@@ -399,6 +408,8 @@ class Facts:
                     self.read(a[3:])
         elif prog == "find":
             start = [a for a in args[:next((i for i, a in enumerate(args) if a.startswith("-")), len(args))]] or ["."]
+            for a in start:
+                self.search(a, names=not any(re.match(r"-(exec|ok)(dir)?$", w) for w in args))
             if "-delete" in args:
                 for a in start:
                     self.write(a, "delete")
@@ -419,6 +430,10 @@ class Facts:
         elif prog in ("source", "."):
             for a in plain[:1]:
                 self.read(a)
+
+        if prog in ("rg", "ugrep") or (prog in ("grep", "egrep", "fgrep") and any(re.match(r"^-[a-zA-Z]*[rR]|^--(dereference-)?recursive", a) for a in args)):
+            for a in (plain if any(a in ("-e", "-f", "--regexp", "--file") for a in args) else plain[1:]) or ["."]:
+                self.search(a)
 
         if prog in DATABASE and not (prog == "gbrain" and self.commands[-1]["sub"] in LOOKING):
             text = " ".join(args) + "\n" + (stdin or "")
@@ -542,6 +557,22 @@ class Facts:
                 self.read(p.split(" -")[0])
 
 
+def receiver(call, given):
+    """Which agent a message goes to, from Claude Code's own record of the session."""
+    to, session = str(given.get("to") or given.get("recipient") or ""), str(call.get("session_id") or "")
+    if to == "main":
+        return "controller"
+    if re.fullmatch(r"[\w-]+", to) and re.fullmatch(r"[\w-]+", session):
+        for path in glob.glob("%s/.claude/projects/*/%s/subagents/**/agent-%s.meta.json" % (HOME, session, to), recursive=True):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    kind = str(json.load(f).get("agentType") or "").lower()
+                return kind if kind in AGENTS else "subagent"
+            except (OSError, ValueError, AttributeError):
+                pass
+    return "unknown"
+
+
 def facts_of(call):
     given = call.get("tool_input")
     given = given if isinstance(given, dict) else {}
@@ -570,6 +601,9 @@ def facts_of(call):
         for key in ("file_path", "path", "glob", "pattern" if tool == "Glob" else "path"):
             if given.get(key):
                 f.read(str(given[key]))
+        if tool != "Read":
+            pattern = str(given.get("pattern") or "") if tool == "Glob" else ""
+            f.search(pattern if re.match(r"^(/|~|[A-Za-z]:)", pattern) else os.path.join(str(given.get("path") or cwd), pattern), names=tool == "Glob")
 
     kind = str(call.get("agent_type") or "").lower()
     if kind in AGENTS:
@@ -582,7 +616,8 @@ def facts_of(call):
     project = m.group(1) if m else next((p for w, p in WORKSPACES.items()
                                          if re.match(r"^/home/dev-p/claude-workspace/" + w + r"(/|$)", f.named(opened).lower())), "")
     return {"actor": actor, "agent_type": kind, "project": project, "writes": f.writes, "reads": f.reads,
-            "commands": f.commands, "hosts": f.hosts, "sql": f.sql, "edits": edits}
+            "commands": f.commands, "hosts": f.hosts, "sql": f.sql, "edits": edits, "searches": f.searches, "listings": f.listings,
+            "to": receiver(call, given) if tool == "SendMessage" else ""}
 
 
 # ---------------------------------------------------------------- the answer

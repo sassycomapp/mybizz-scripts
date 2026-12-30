@@ -1,6 +1,6 @@
 -- Reads one project's state from the PDLF ledger into {slug}-project-library\temp\devlog.json, for pdlf-devlog.py.
 -- Read-only. Run through pdlf-sql.sh, which sets the variable slug first:
---   bash /mnt/c/mybizz/scripts/pdlf-sql.sh '\set slug {slug} \\ \i C:/mybizz/scripts/pdlf-devlog.sql'
+--   bash /mnt/c/mybizz/scripts/pdlf-sql.sh --devlog {slug}
 \set out 'C:/dev/dev-' :slug '/' :slug '-project-library/temp/devlog.json'
 \o :out
 WITH live AS (

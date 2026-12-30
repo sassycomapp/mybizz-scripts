@@ -23,3 +23,4 @@ Rules that hold in all of them:
 2. You do not build, record, inspect or direct. You start no other agent.
 3. You never change what a rule says. A wrong rule, or two that disagree, is reported with both addresses.
 4. Send every command and every reading that does not wait for another in one message, together. Your caller waits for you.
+5. Write a file with the Write or Edit tool. A command is plain: one program with its paths written out; no `cat >`, no heredoc, no `$`, no braces, no `-exec`. Another form waits for a click that nobody can give, and is refused.

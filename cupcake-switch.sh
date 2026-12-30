@@ -47,7 +47,7 @@ status)
 install)
   [ -d "$COMPILED" ] || { echo "STOP: no compiled rules in $COMPILED"; exit 1; }
   opa check --strict "$COMPILED"/cup-*.rego || { echo "STOP: the rules do not compile. Nothing was changed."; exit 1; }
-  rm -rf "$KEEP"; mkdir -p "$KEEP" && cp -r "$POLICIES/claude" "$KEEP/claude" && cp "$SETTINGS" "$KEEP/settings.json" || { echo "STOP: no safe copy could be made. Nothing was changed."; exit 1; }
+  rm -rf "$KEEP"; mkdir -p "$KEEP" && cp -r "$POLICIES/claude" "$KEEP/claude" && cp "$SETTINGS" "$KEEP/settings.json" && { [ ! -d "$FALLBACK/claude" ] || cp -r "$FALLBACK/claude" "$KEEP/fallback"; } || { echo "STOP: no safe copy could be made. Nothing was changed."; exit 1; }
 
   # The issuer's own three rules are kept, unused, beside the other set-aside files: the Mybizz rules cover their subjects
   if [ -d "$POLICIES/claude/builtins" ]; then mkdir -p "$POLICIES/bak"; rm -rf "$POLICIES/bak/claude-builtins"; mv "$POLICIES/claude/builtins" "$POLICIES/bak/claude-builtins"; fi
@@ -63,7 +63,8 @@ install)
     echo "ALL PASS. The rules are kept. They hold for every session opened from now on."
   else
     rm -rf "$POLICIES/claude"; cp -r "$KEEP/claude" "$POLICIES/claude"; rm -rf "$FALLBACK/claude"
-    echo; echo "NOT CONNECTED: a test went wrong. The rules were taken out again, and Claude Code works as before."; exit 1
+    [ ! -d "$KEEP/fallback" ] || cp -r "$KEEP/fallback" "$FALLBACK/claude"
+    echo; echo "A test went wrong. The new rules were taken out again, and Claude Code works as before."; exit 1
   fi ;;
 *) echo "Use: bash cupcake-switch.sh install | on | off | status"; exit 1 ;;
 esac

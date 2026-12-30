@@ -172,14 +172,20 @@ def do_map(path):
     if wrong:
         raise Refused("the map is not complete:\n   " + "\n   ".join(wrong))
     tasks = data["tasks"]
-    have = {int(n) for (n,) in sql(f"SELECT task_no FROM tasks WHERE {where(data, False)};")}
-    if have - {t["task"] for t in tasks}:
-        raise Refused(f"the map leaves out tasks already recorded: {sorted(have - {t['task'] for t in tasks})}")
+    have = {int(n): (status, "|".join(title)) for n, status, *title in
+            sql(f"SELECT task_no, status, title FROM tasks WHERE {where(data, False)};")}
+    if set(have) - {t["task"] for t in tasks}:
+        raise Refused(f"the map leaves out tasks already recorded: {sorted(set(have) - {t['task'] for t in tasks})}")
     new = [t for t in tasks if t["task"] not in have]
-    if new:
-        sql("BEGIN; " + " ".join(f"INSERT INTO tasks (project_slug, run, step_number, ticket, task_no, title) VALUES ({q(data['project'])}, "
-            f"{q(data['run'])}, {q(step(data))}, {q(data.get('ticket') or '')}, {t['task']}, {q(t['title'])});" for t in new) + " COMMIT;")
-    print(f"RECORDED: the map holds {len(tasks)} task(s), {len(new)} of them new")
+    renamed = [t for t in tasks if t["task"] in have and have[t["task"]][1] != str(t["title"])]
+    closed = sorted(t["task"] for t in renamed if have[t["task"]][0] == "complete")
+    if closed:
+        raise Refused(f"the map changes the title of closed tasks: {closed}")
+    if new or renamed:
+        sql("BEGIN; " + " ".join([f"INSERT INTO tasks (project_slug, run, step_number, ticket, task_no, title) VALUES ({q(data['project'])}, "
+            f"{q(data['run'])}, {q(step(data))}, {q(data.get('ticket') or '')}, {t['task']}, {q(t['title'])});" for t in new]
+            + [f"UPDATE tasks SET title = {q(t['title'])} WHERE {where({**data, 'task': t['task']})};" for t in renamed]) + " COMMIT;")
+    print(f"RECORDED: the map holds {len(tasks)} task(s), {len(new)} of them new, {len(renamed)} with a new title")
 
 
 def do_sheet(path):
