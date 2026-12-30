@@ -1,10 +1,10 @@
--- The lock of the PDLF ledger: a task starts only with its job sheet, and a task or a step closes only when its passes
--- are recorded. Run once by the developer, through install-pdlf-lock.sh, as the postgres superuser.
+-- The lock of the PDLF ledger: a task starts only with its job sheet, a task closes only after the QC has passed it, and a
+-- step closes only when its tasks are closed. Run once by the developer, through install-pdlf-lock.sh, as the postgres superuser.
 -- The whole script runs as one transaction: it applies completely or not at all. It may be run again without harm.
 --
 -- After this script:
 --   tasks           one row for each task of a step. pdlf_agent reads it and cannot write it.
---   pdlf_checker    the user of pdlf-task.py, which writes a pass only from evidence.
+--   pdlf_checker    the user of pdlf-task.py, which records a pass only from evidence and only for the QC.
 --   pdlf_developer  may release a task by hand, with the reason (pdlf-release.sh).
 --   steps           a row closes (complete or skipped) only when every task of the step is complete. The entry points,
 --                   Steps 02 to 10, are David's own answers and have no task.
@@ -30,17 +30,25 @@ CREATE TABLE IF NOT EXISTS public.tasks (
   started_at     timestamptz,
   evidence_at    timestamptz,
   evidence_hash  text,
-  method_at      timestamptz,
-  method_by      text,
-  method_hash    text,
-  quality_at     timestamptz,
-  quality_by     text,
-  quality_hash   text,
+  qc_at          timestamptz,
+  qc_by          text,
+  qc_hash        text,
   completed_at   timestamptz,
   released_at    timestamptz,
   release_reason text,
   created_at     timestamptz NOT NULL DEFAULT now()
 );
+-- One pass, the QC's. The columns of any other pass are removed, unless a task that still counts holds one.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'tasks' AND column_name = 'method_at') THEN
+    IF EXISTS (SELECT 1 FROM public.tasks WHERE status <> 'superseded' AND (method_at IS NOT NULL OR quality_at IS NOT NULL)) THEN
+      RAISE EXCEPTION 'LOCK: a task that still counts holds a pass that is not the QC''s; nothing was changed';
+    END IF;
+    ALTER TABLE public.tasks DROP COLUMN method_at, DROP COLUMN method_by, DROP COLUMN method_hash,
+                             DROP COLUMN quality_at, DROP COLUMN quality_by, DROP COLUMN quality_hash;
+  END IF;
+END $$;
+ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS qc_at timestamptz, ADD COLUMN IF NOT EXISTS qc_by text, ADD COLUMN IF NOT EXISTS qc_hash text;
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_one_live ON public.tasks (project_slug, run, step_number, ticket, task_no)
   WHERE status <> 'superseded';
 ALTER TABLE public.tasks OWNER TO pdlf_owner;
@@ -52,8 +60,7 @@ DECLARE
   open_count integer;
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    IF NEW.status <> 'pending' OR NEW.evidence_at IS NOT NULL OR NEW.method_at IS NOT NULL
-       OR NEW.quality_at IS NOT NULL OR NEW.released_at IS NOT NULL THEN
+    IF NEW.status <> 'pending' OR NEW.evidence_at IS NOT NULL OR NEW.qc_at IS NOT NULL OR NEW.released_at IS NOT NULL THEN
       RAISE EXCEPTION 'LOCK: % must begin as pending, without a pass', what;
     END IF;
     RETURN NEW;
@@ -69,8 +76,8 @@ BEGIN
      AND session_user <> 'pdlf_developer' THEN
     RAISE EXCEPTION 'LOCK: only David releases a task by hand';
   END IF;
-  IF NEW.sheet_hash IS DISTINCT FROM OLD.sheet_hash THEN      -- a new job sheet: every pass is asked again
-    NEW.evidence_at := NULL; NEW.method_at := NULL; NEW.quality_at := NULL;
+  IF NEW.sheet_hash IS DISTINCT FROM OLD.sheet_hash THEN      -- a new job sheet: the evidence and the pass are asked again
+    NEW.evidence_at := NULL; NEW.qc_at := NULL;
   END IF;
   IF NEW.status = 'in_progress' AND (NEW.sheet IS NULL OR NEW.sheet_hash IS NULL) THEN
     RAISE EXCEPTION 'LOCK: % has no job sheet and cannot start', what;
@@ -86,17 +93,14 @@ BEGIN
       IF NEW.evidence_at IS NULL OR NEW.evidence_at < NEW.started_at THEN
         RAISE EXCEPTION 'LOCK: % has no pass of the evidence check', what;
       END IF;
-      IF NEW.method_at IS NULL OR NEW.method_at < NEW.started_at THEN
-        RAISE EXCEPTION 'LOCK: % has no pass of the Systems Manager', what;
+      IF NEW.qc_at IS NULL OR NEW.qc_by IS NULL OR NEW.qc_at < NEW.started_at THEN
+        RAISE EXCEPTION 'LOCK: % has no pass of the QC', what;
       END IF;
-      IF NEW.quality_at IS NULL OR NEW.quality_at < NEW.started_at THEN
-        RAISE EXCEPTION 'LOCK: % has no pass of the quality check', what;
+      IF NEW.qc_by = NEW.session THEN
+        RAISE EXCEPTION 'LOCK: % was passed by the agent that did it', what;
       END IF;
-      IF NEW.method_by = NEW.session OR NEW.quality_by = NEW.session OR NEW.method_by = NEW.quality_by THEN
-        RAISE EXCEPTION 'LOCK: % was passed by its own session, or twice by one reader', what;
-      END IF;
-      IF NEW.evidence_hash IS DISTINCT FROM NEW.method_hash OR NEW.evidence_hash IS DISTINCT FROM NEW.quality_hash THEN
-        RAISE EXCEPTION 'LOCK: % changed after a pass; the changed work is passed again', what;
+      IF NEW.evidence_hash IS NULL OR NEW.evidence_hash IS DISTINCT FROM NEW.qc_hash THEN
+        RAISE EXCEPTION 'LOCK: % changed after the pass; the changed work is inspected again', what;
       END IF;
       SELECT count(*) INTO open_count FROM triage_findings t JOIN steps s ON s.id = t.step_id
        WHERE s.project_slug = NEW.project_slug AND s.run = NEW.run AND s.ticket = NEW.ticket

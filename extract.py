@@ -4,11 +4,15 @@
   python3 /mnt/c/mybizz/scripts/extract.py make LIST EXTRACT     copy every passage of LIST from its source into EXTRACT
   python3 /mnt/c/mybizz/scripts/extract.py add LIST EXTRACT      the same, added to an extract that exists
   python3 /mnt/c/mybizz/scripts/extract.py check EXTRACT         compare every passage with its source, as it is now
+  python3 /mnt/c/mybizz/scripts/extract.py saved PROJECT WORDS / OTHER WORDS     the saved extracts of a project on these words
+
+Extracts are saved in the project library, pdlf-outputs/{step}/librarian/, and their names end with -extract.md. saved looks
+in every step. It compares each passage with its source and says which still stand and where; one that does not is never used.
 
 LIST is a YAML file. The Librarian names the passages; this program copies them, so no rule passes through an agent's words:
   request: ...                          the work and its output, or the question
-  task: 35 mb-1-fda app1 --ticket 05    for a task of a PDLF step, where it is required. The program names every document of its
-                                        reading list that is not quoted, so that none is dropped in silence
+  task: 35 mb-1-fda app1 --ticket 05    for a task of a PDLF step, where it is required; --ticket NUMBER again for each further
+                                        ticket. The program names every document of its reading list that is not quoted, so that none is dropped in silence
   passages:
     - from: C:\\...\\document.md          or /mnt/c/...
       heading: 1.6 Reschedule and cancel    the words of the heading, without #; the section with its subsections
@@ -21,7 +25,7 @@ LIST is a YAML file. The Librarian names the passages; this program copies them,
 A list holds at least one passage or one no_source.
 check refuses a passage that differs from its source by one character, an address that does not exist, a text that this
 program did not write, and an extract without an answer. Exit code 0: right. 1: refused, with every reason. 2: could not run."""
-import argparse, importlib.util, json, os, re, subprocess, sys, tempfile
+import argparse, glob, importlib.util, json, os, re, subprocess, sys, tempfile
 
 import yaml
 
@@ -55,6 +59,9 @@ def disk(path):
     return f"/mnt/{m[1].lower()}/" + m[2].replace("\\", "/") if m else path.strip()
 
 
+HOME = re.compile(r"/pdlf-outputs/[^/]+/librarian/")      # where extracts are saved, in every step of a project
+
+
 def windows(path):
     return path[5].upper() + ":\\" + path[7:].replace("/", "\\")
 
@@ -66,6 +73,8 @@ def source(address):
         raise Refused(f"{address}: not in a Mybizz folder")
     if "/obsolete/" in path or re.search(r"/\.env|/access-info/|/credentials/", path):
         raise Refused(f"{address}: this place is never a source")
+    if HOME.search(path):
+        raise Refused(f"{address}: a saved extract is a copy, never a source; name the document it was copied from")
     try:
         with open(path, encoding="utf-8", newline="") as f:
             return path, f.read().replace("\r\n", "\n").split("\n")
@@ -169,8 +178,8 @@ def notes_of(data):
 def unquoted(task, passages, notes):
     """The documents on the reading list of a task that the extract neither quotes nor names as left out."""
     words = str(task).split()
-    if len(words) not in (3, 5) or not re.fullmatch(r"[\w -]+", str(task)):
-        raise Refused("'task' is: STEP PROJECT RUN, or STEP PROJECT RUN --ticket NUMBER")
+    if len(words) < 3 or len(words) % 2 == 0 or set(words[3::2]) - {"--ticket"} or not re.fullmatch(r"[\w -]+", str(task)):
+        raise Refused("'task' is: STEP PROJECT RUN, or STEP PROJECT RUN --ticket NUMBER, with --ticket NUMBER again for each further ticket")
     with tempfile.TemporaryDirectory() as folder:
         out = os.path.join(folder, "list.json")
         done = subprocess.run([sys.executable, os.path.join(HERE, "reading-list.py"), *words, "--json", out], capture_output=True, text=True)
@@ -257,6 +266,12 @@ def make(args):
         return 1
     joined = {(p["name"], p["first"], p["last"]): p for p in before + passages}
     text = write(requests, list(joined.values()), notes)
+    folder = os.path.dirname(os.path.abspath(args.extract))
+    if HOME.search(folder + "/") and os.path.isdir(os.path.dirname(folder)):      # the step's folder exists; its librarian folder may not
+        os.makedirs(folder, exist_ok=True)
+    if not os.path.isdir(folder):
+        print(f"REFUSED  no such folder: {folder}\nNothing was written.")
+        return 1
     with open(args.extract, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     print(f"WRITTEN  {args.extract}: {len(joined)} passages, {sum(len(p['text']) for p in joined.values())} characters of source text")
@@ -307,6 +322,53 @@ def check(args):
     return 1 if faults else 0
 
 
+def standing(p):
+    """(does the passage still stand, where) of a saved passage. A text that only moved down or up its document still stands."""
+    try:
+        _path, lines = source(p["name"].partition(" > ")[0])
+    except Refused:
+        return False, "the document is gone"
+    text = p["text"].split("\n")
+    places = [n for n in range(1, len(lines) - len(text) + 2) if lines[n - 1:n - 1 + len(text)] == text]
+    if not places:
+        return False, "the document says something else now"
+    first = min(places, key=lambda n: abs(n - p["first"]))
+    return True, f"lines {first}-{first + len(text) - 1}"
+
+
+def saved(args):
+    if not re.fullmatch(r"[a-z0-9-]+", args.project):
+        print("extract: PROJECT is a slug, such as mb-1-fda")
+        return 2
+    home = f"/mnt/c/dev/dev-{args.project}/{args.project}-project-library/pdlf-outputs"
+    if not os.path.isdir(home):
+        print(f"extract: no such project: {home}")
+        return 2
+    words_of = catalogue().words_of
+    asked, found = [set(words_of(a)) for a in " ".join(args.words).split(" / ")], []
+    for path in sorted(glob.glob(home + "/*/librarian/*-extract.md")):
+        try:
+            requests, passages, notes = read(path)
+        except (Refused, SystemExit):
+            print(f"NOT USABLE  {path}: extract.py did not write it so, or it was changed")
+            continue
+        subject = set(words_of(" ".join(requests + [p["name"].rpartition("\\")[2] + " " + p["why"] for p in passages] + notes["no_source"])))
+        score = max((len(a & subject) / len(a) for a in asked if a), default=0)
+        if score >= 0.5:
+            found.append((score, path, requests, passages, notes))
+    for _score, path, requests, passages, notes in sorted(found, key=lambda f: -f[0])[:5]:
+        print(f"\n{path}\n  Asked: {'; '.join(requests)}")
+        for p in passages:
+            stands, place = standing(p)
+            print(f"  {'STANDS ' if stands else 'CHANGED'}  {p['name']}: {place}. {p['why']}")
+        for row in notes["no_source"]:
+            print(f"  SEARCH AGAIN  no source was found for: {row[2:]}")
+    if not found:
+        print("No saved extract on these words.")
+    print("\nA saved extract does not know a document written after it. Search the catalogue as well.")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -315,8 +377,11 @@ def main():
         p.add_argument("list")
         p.add_argument("extract")
     commands.add_parser("check").add_argument("extract")
+    look = commands.add_parser("saved")
+    look.add_argument("project")
+    look.add_argument("words", nargs="+")
     args = parser.parse_args()
-    sys.exit(check(args) if args.command == "check" else make(args))
+    sys.exit({"check": check, "saved": saved}.get(args.command, make)(args))
 
 
 if __name__ == "__main__":
