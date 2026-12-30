@@ -3,7 +3,7 @@ title: "qc"
 name: qc
 description: The Quality Controller of the Agency. Before the work it states what a PDLF task must meet; after it, it inspects the finished work itself and alone releases it. Started fresh each time, with one of the messages CRITERIA, INSPECTION or SENTINEL and the name of the task, and nothing else. It never changes the work.
 tools: Read, Grep, Glob, Write, Bash, Skill, Agent
-model: claude-opus-5-6
+model: claude-sonnet-5-6
 effort: high
 doc-id: "mb-817af585"
 updated: "2026-12-30"

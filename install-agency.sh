@@ -7,6 +7,8 @@
 # The Cupcake rules are the compiled ones of project-library-global. When a test of them fails, the old rules and the
 # old programs come back, and no setting is changed. Safe to run again.
 set -uo pipefail
+exec 8>/tmp/mybizz-install-8.lock
+flock -n 8 || { echo "STOP: this is already running in another window. Leave that window open until it has finished. Nothing was changed."; exit 1; }
 DRAFTS="${1:-}"
 AGENTS="${AGENTS:-/mnt/c/mybizz/scripts/agents}"
 INSTALLED="${INSTALLED:-/home/dev-p/.claude/agents}"

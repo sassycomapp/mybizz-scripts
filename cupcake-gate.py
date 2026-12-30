@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 HOME = "/home/dev-p"
 CUPCAKE = HOME + "/.cupcake/bin/cupcake"
@@ -573,6 +574,26 @@ def receiver(call, given):
     return "unknown"
 
 
+def limits(call):
+    """How many agents this session has started, by Claude Code's own record, and what the developer allows."""
+    session, allowed = str(call.get("session_id") or ""), {"agents": 5, "opus": False}
+    if session == "test-limit-reached":                          # only for the rule tests; a real session has a long code
+        return {"started": 5, "agents": 5, "opus": False}
+    if session == "test":
+        return {"started": 0, "agents": 5, "opus": False}
+    try:
+        with open("/mnt/c/mybizz/scripts/agent-limits.json", encoding="utf-8") as f:
+            given = json.load(f)
+        if float(given["until"]) > time.time():
+            allowed = {"agents": int(given["agents"]), "opus": given["opus"] is True}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass                                                     # unreadable: the standard holds
+    started = 0
+    if re.fullmatch(r"[\w-]+", session):
+        started = len(glob.glob("%s/.claude/projects/*/%s/subagents/**/*.meta.json" % (HOME, session), recursive=True))
+    return dict(allowed, started=started)
+
+
 def facts_of(call):
     given = call.get("tool_input")
     given = given if isinstance(given, dict) else {}
@@ -617,7 +638,8 @@ def facts_of(call):
                                          if re.match(r"^/home/dev-p/claude-workspace/" + w + r"(/|$)", f.named(opened).lower())), "")
     return {"actor": actor, "agent_type": kind, "project": project, "writes": f.writes, "reads": f.reads,
             "commands": f.commands, "hosts": f.hosts, "sql": f.sql, "edits": edits, "searches": f.searches, "listings": f.listings,
-            "to": receiver(call, given) if tool == "SendMessage" else ""}
+            "to": receiver(call, given) if tool == "SendMessage" else "",
+            "limits": limits(call) if tool in ("Agent", "Task") else {}}
 
 
 # ---------------------------------------------------------------- the answer

@@ -45,6 +45,8 @@ off)
 status)
   connect status; ls "$POLICIES/claude"/cup-*.rego 2>/dev/null | grep -vc shared-facts | sed 's/$/ rules in place/' ;;
 install)
+  exec 9>/tmp/mybizz-install-9.lock
+  flock -n 9 || { echo "STOP: this is already running in another window. Leave that window open until it has finished. Nothing was changed."; exit 1; }
   [ -d "$COMPILED" ] || { echo "STOP: no compiled rules in $COMPILED"; exit 1; }
   opa check --strict "$COMPILED"/cup-*.rego || { echo "STOP: the rules do not compile. Nothing was changed."; exit 1; }
   rm -rf "$KEEP"; mkdir -p "$KEEP" && cp -r "$POLICIES/claude" "$KEEP/claude" && cp "$SETTINGS" "$KEEP/settings.json" && { [ ! -d "$FALLBACK/claude" ] || cp -r "$FALLBACK/claude" "$KEEP/fallback"; } || { echo "STOP: no safe copy could be made. Nothing was changed."; exit 1; }
@@ -57,7 +59,7 @@ install)
   rm -rf "$FALLBACK/claude"; mkdir -p "$FALLBACK/claude"
   cp "$FALLBACK/opencode/cup-noop-fallback.rego" "$FALLBACK/claude/"
 
-  echo "The rules are in place. Cupcake now judges every test. Nothing in a test is carried out."; echo
+  echo "The rules are in place. Cupcake now judges every test. Nothing in a test is carried out."; echo "This takes about 6 minutes and shows nothing until the end. Leave this window open, and start it only once."; echo
   if python3 /mnt/c/mybizz/scripts/cupcake-test.py; then
     echo; connect on
     echo "ALL PASS. The rules are kept. They hold for every session opened from now on."
