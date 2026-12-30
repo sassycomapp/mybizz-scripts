@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 set -uo pipefail
+
+# This script finds GBrain and its keys by itself, however it is started. A terminal gets both from ~/.bashrc;
+# a bare shell ("wsl.exe bash ...") does not read that file. An agent never holds the keys, so they are not
+# loaded in a Claude Code session.
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+if [ -z "${CLAUDECODE:-}" ] && [ -r "$HOME/.secrets/env" ]; then set +u; . "$HOME/.secrets/env"; set -u; fi
 LOGDIR="/mnt/c/mybizz/logs/gbrain-logs"
 mkdir -p "$LOGDIR"
 TIMESTAMP=$(date +%Y-%m-%dT%H-%M-%S)
@@ -17,10 +23,11 @@ echo "=== gbrain sync start: $TIMESTAMP ==="
 # mybizz-os-docs, the other 16 sources were silently skipped).
 # Enumerate every registered source and sync each explicitly, so new
 # sources are covered automatically when they are registered.
+command -v gbrain >/dev/null || { echo "ERROR: the GBrain program is not in $HOME/.bun/bin" >&2; exit 1; }
 echo "[1/3] Enumerating registered sources..."
 SOURCES=$(gbrain sources list --json | jq -r '.sources[].id')
 if [ -z "$SOURCES" ]; then
-  echo "ERROR: could not enumerate sources (jq missing or 'gbrain sources list' failed)" >&2
+  echo "ERROR: GBrain is installed but did not list its sources; its own message is above" >&2
   exit 1
 fi
 echo "      $(echo "$SOURCES" | wc -l) source(s) found"

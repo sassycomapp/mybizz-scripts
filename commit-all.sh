@@ -6,6 +6,7 @@
 # graph of each app repository committed since its last graph.
 #   bash commit-all.sh "your message"   does everything
 #   bash commit-all.sh --status         only shows what would be committed; changes nothing
+export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"   # a bare shell ("wsl.exe bash ...") does not know these folders
 SYNC="${SYNC:-/mnt/c/mybizz/scripts/sync-gbrain.sh}"
 if [ -n "${REPOS_OVERRIDE:-}" ]; then read -r -a REPOS <<< "$REPOS_OVERRIDE"; else
 REPOS=(
