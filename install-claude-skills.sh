@@ -33,7 +33,8 @@ done
 echo "2. Mybizz, PDLF, Archify and security skills (~/.config/opencode/skills)"
 for n in archify pdlf-init secure-software-engineering security-audit-methodology \
          mb-archify-scope mb-close-out mb-compile-rules mb-form-builder mb-memory-system-diagnostic \
-         mb-project-docs mb-sentinel-review mb-submit-memory mb-sysdoc-creator; do
+         mb-project-docs mb-sentinel-review mb-submit-memory mb-sysdoc-creator \
+         mb-catalogue mb-extract mb-map-keeper; do
   link "$n" "$HOME/.config/opencode/skills/$n"
 done
 

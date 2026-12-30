@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Commit, update GBrain and push every repository on the list below with one command.
-# Before committing it also: copies each changed MyBizz skill and pdlf-init into its installed copy, which
+# Before committing it also: copies each changed MyBizz skill and each of PDLF's own skills into its installed copy, which
 # OpenCode reads directly and Claude Code reads through its link in ~/.claude/skills; rebuilds gstack's
 # OpenCode skills when gstack's sources changed (Claude Code reads gstack's own checkout); and refreshes the
 # graph of each app repository committed since its last graph.
@@ -61,9 +61,11 @@ for src in /mnt/c/mybizz/mb-*/mb-*.md; do
     { awk 'c<2{print} /^---$/{c++}' "$dst"; printf '%s\n' "$body_src"; } > "$dst.new" && mv "$dst.new" "$dst" && echo "   installed skill updated: $n"
   fi
 done
-# pdlf-init: its source is a complete SKILL.md; the installed copy is replaced whole when it differs.
-PI_SRC=/mnt/c/pdlf/pdlf-library/skills-local/pdlf-init/SKILL.md; PI_DST="$SKILLS/pdlf-init/SKILL.md"
-if [ -f "$PI_SRC" ] && [ -f "$PI_DST" ] && ! cmp -s "$PI_SRC" "$PI_DST"; then cp "$PI_SRC" "$PI_DST" && echo "   installed skill updated: pdlf-init"; fi
+# PDLF's own skills: each source is a complete SKILL.md; the installed copy is replaced whole when it differs.
+for PS_SRC in /mnt/c/pdlf/pdlf-library/skills-local/*/SKILL.md; do
+  PS="$(basename "$(dirname "$PS_SRC")")"; PS_DST="$SKILLS/$PS/SKILL.md"
+  if [ -f "$PS_DST" ] && ! cmp -s "$PS_SRC" "$PS_DST"; then cp "$PS_SRC" "$PS_DST" && echo "   installed skill updated: $PS"; fi
+done
 # gstack: rebuild its OpenCode skills when any of its sources changed since the last rebuild.
 GS=/mnt/c/mybizz/gstack; STAMP="$LOGDIR/gstack-rebuild.stamp"
 if [ -d "$GS" ] && { [ ! -f "$STAMP" ] || [ -n "$(find "$GS" -path "$GS/.git" -prune -o -path "$GS/.opencode" -prune -o -path "$GS/node_modules" -prune -o -type f -newer "$STAMP" -print -quit)" ]; }; then

@@ -114,7 +114,7 @@ class Builder:
 
     def text(self, date):
         self.earlier()
-        out = [f'---\ntitle: "sysmap"\nupdated: "{date}"\ndoc-id: "{self.identity()}"\n---\n' if self.identity() else
+        out = [f'---\ntitle: "sysmap"\nupdated: "{date}"\ndoc-id: "{self.identity()}"\n{self.fields()}---\n' if self.identity() else
                f'---\ntitle: "sysmap"\nupdated: "{date}"\n---\n', HEAD.format(**{k: self.link(v) for k, v in NAMED.items()})]
         phase = ""
         for number, s in self.steps.items():
@@ -141,6 +141,14 @@ class Builder:
         with open(MAP, encoding="utf-8") as f:
             m = re.search(r'^doc-id: "([^"]+)"', f.read(600), re.M)
         return m[1] if m else ""
+
+    @staticmethod
+    def fields():
+        """The type, tags and aliases that the save wrote; they are kept."""
+        if not os.path.exists(MAP):
+            return ""
+        with open(MAP, encoding="utf-8") as f:
+            return "".join(re.findall(r"^(?:type|tags|aliases):.*\n", f.read(900).split("\n---\n")[0] + "\n", re.M))
 
 
 def main():

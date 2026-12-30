@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Writes an extract from a list of addresses, and compares an extract with its sources, word for word.
+
+  python3 /mnt/c/mybizz/scripts/extract.py make LIST EXTRACT     copy every passage of LIST from its source into EXTRACT
+  python3 /mnt/c/mybizz/scripts/extract.py add LIST EXTRACT      the same, added to an extract that exists
+  python3 /mnt/c/mybizz/scripts/extract.py check EXTRACT         compare every passage with its source, as it is now
+
+LIST is a YAML file. The Librarian names the passages; this program copies them, so no rule passes through an agent's words:
+  request: ...                          the work and its output, or the question
+  task: 35 mb-1-fda app1 --ticket 05    for a task of a PDLF step, where it is required. The program names every document of its
+                                        reading list that is not quoted, so that none is dropped in silence
+  passages:
+    - from: C:\\...\\document.md          or /mnt/c/...
+      heading: 1.6 Reschedule and cancel    the words of the heading, without #; the section with its subsections
+      lines: 60-64                      only these lines of the file. One of the two is enough: the program adds the heading
+      why: ...                          what it governs in this work
+  conflicts:   [{between: [ADDRESS, ADDRESS], what: ..}]       ADDRESS is a file, or "file > heading"
+  outdated:    [{document: ADDRESS, what: ..}]
+  left_out:    [{document: ADDRESS, why: ..}]                  considered, and why it does not govern
+  no_source:   [{question: .., looked: [..]}]                  what no document answers, and where it was looked for
+A list holds at least one passage or one no_source.
+check refuses a passage that differs from its source by one character, an address that does not exist, a text that this
+program did not write, and an extract without an answer. Exit code 0: right. 1: refused, with every reason. 2: could not run."""
+import argparse, importlib.util, json, os, re, subprocess, sys, tempfile
+
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLACES = ("/mnt/c/dev/", "/mnt/c/pdlf/", "/mnt/c/mybizz/", "/mnt/c/data-mybizz-mgt/")
+PASSAGE = re.compile(r"^### (\d+)\. (.+?)\n\nLines (\d+) to (\d+)\. (.*?)\n\n(~{4,})\n(.*?)\n\6\n", re.M | re.S)
+NOTES = (("conflicts", "Conflicts"), ("outdated", "Out of date"), ("left_out", "Considered and left out"), ("no_source", "No source"),
+         ("unquoted", "On the reading list and not quoted"))
+
+
+TASK_FILE = re.compile(r"task-\d+-extract\.md$")          # the file name of a task's extract; a question's extract has another
+
+
+class Refused(Exception):
+    pass
+
+
+def catalogue():
+    spec = importlib.util.spec_from_file_location("catalogue", os.path.join(HERE, "catalogue.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(module)
+    return module
+
+
+headings_of = catalogue().headings_of
+
+
+def disk(path):
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", path.strip())
+    return f"/mnt/{m[1].lower()}/" + m[2].replace("\\", "/") if m else path.strip()
+
+
+def windows(path):
+    return path[5].upper() + ":\\" + path[7:].replace("/", "\\")
+
+
+def source(address):
+    """(path, lines) of a document an extract may quote."""
+    path = os.path.realpath(disk(address))
+    if not path.startswith(PLACES):
+        raise Refused(f"{address}: not in a Mybizz folder")
+    if "/obsolete/" in path or re.search(r"/\.env|/access-info/|/credentials/", path):
+        raise Refused(f"{address}: this place is never a source")
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return path, f.read().replace("\r\n", "\n").split("\n")
+    except (OSError, UnicodeDecodeError):
+        raise Refused(f"{address}: no such document, or not a text")
+
+
+def plain(words):
+    return re.sub(r"\s+", " ", words.strip().lstrip("#").strip()).lower()
+
+
+def section(path, lines, heading, inside=None):
+    """[(first, last)] of the sections with this heading. The last line is the last one that holds text."""
+    heads, found = headings_of("\n".join(lines)), []
+    for n, (at, level, words) in enumerate(heads):
+        if plain(words) != plain(heading):
+            continue
+        end = next((a - 1 for a, l, _w in heads[n + 1:] if l <= level), len(lines))
+        while end > at and not lines[end - 1].strip():
+            end -= 1
+        if inside is None or at <= inside[0] and inside[1] <= end:
+            found.append((at, end))
+    if not found:
+        near = [w for _a, _l, w in heads if plain(heading) in plain(w) or plain(w) in plain(heading)][:5]
+        where = f" that holds lines {inside[0]} to {inside[1]}" if inside else ""
+        raise Refused(f"{path}: no heading '{heading}'{where}" + (f"; it has: {'; '.join(near)}" if near else ""))
+    return found
+
+
+def heading_over(lines, inside):
+    """The heading of the smallest section that holds these lines, or None."""
+    heads, best = headings_of("\n".join(lines)), None
+    for n, (at, level, words) in enumerate(heads):
+        end = next((a - 1 for a, l, _w in heads[n + 1:] if l <= level), len(lines))
+        if at <= inside[0] and inside[1] <= end:
+            best = words
+    return best
+
+
+def address(text):
+    """A file, or 'file > heading', that exists. Returned in its one form."""
+    file, _mark, heading = str(text).partition(" > ")
+    path, lines = source(file)
+    if heading:
+        section(path, lines, heading)
+    return windows(path) + (" > " + heading.strip() if heading else "")
+
+
+def one_line(text, what):
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not text:
+        raise Refused(f"{what} is missing")
+    return text
+
+
+def passage(row):
+    path, lines = source(one_line(row.get("from"), "'from' of a passage"))
+    why = one_line(row.get("why"), f"{path}: 'why'")
+    heading, wanted = row.get("heading"), row.get("lines")
+    inside = None
+    if wanted is not None:
+        m = re.match(r"^(\d+)(?:\s*-\s*(\d+))?$", str(wanted).strip())
+        if not m or not 1 <= int(m[1]) <= int(m[2] or m[1]) <= len(lines):
+            raise Refused(f"{path}: lines '{wanted}' are not in the file")
+        inside = (int(m[1]), int(m[2] or m[1]))
+    if heading is None and inside is None:
+        raise Refused(f"{path}: give the heading, the lines, or both")
+    if heading is None and path.endswith(".md"):
+        heading = heading_over(lines, inside)
+    if heading is None:
+        place, name = inside, windows(path)
+    else:
+        heading = one_line(heading, f"{path}: 'heading'").lstrip("#").strip()
+        found = section(path, lines, heading, inside)
+        if len(found) > 1:
+            raise Refused(f"{path}: {len(found)} sections are called '{heading}', at lines "
+                          f"{', '.join(str(a) for a, _e in found)}; give the lines")
+        place, name = inside or found[0], windows(path) + " > " + heading
+    text = "\n".join(lines[place[0] - 1:place[1]])
+    if not text.strip():
+        raise Refused(f"{path}: lines {place[0]} to {place[1]} are empty")
+    return {"name": name, "first": place[0], "last": place[1], "why": why, "text": text}
+
+
+def notes_of(data):
+    out = {key: [] for key, _t in NOTES}
+    for row in data.get("conflicts") or []:
+        ends = [address(a) for a in row.get("between") or []]
+        if len(ends) < 2:
+            raise Refused("a conflict names at least two addresses under 'between'")
+        out["conflicts"].append(f"- {' and '.join(ends)}: {one_line(row.get('what'), 'what of a conflict')}")
+    for key, word in (("outdated", "what"), ("left_out", "why")):
+        for row in data.get(key) or []:
+            out[key].append(f"- {address(row.get('document'))}: {one_line(row.get(word), f'{word} of {key}')}")
+    for row in data.get("no_source") or []:
+        looked = "; ".join(one_line(x, "a place under 'looked'") for x in row.get("looked") or [])
+        out["no_source"].append(f"- {one_line(row.get('question'), 'question of no_source')} Looked in: {one_line(looked, 'looked')}")
+    return out
+
+
+def unquoted(task, passages, notes):
+    """The documents on the reading list of a task that the extract neither quotes nor names as left out."""
+    words = str(task).split()
+    if len(words) not in (3, 5) or not re.fullmatch(r"[\w -]+", str(task)):
+        raise Refused("'task' is: STEP PROJECT RUN, or STEP PROJECT RUN --ticket NUMBER")
+    with tempfile.TemporaryDirectory() as folder:
+        out = os.path.join(folder, "list.json")
+        done = subprocess.run([sys.executable, os.path.join(HERE, "reading-list.py"), *words, "--json", out], capture_output=True, text=True)
+        if done.returncode or not os.path.exists(out):
+            raise Refused(f"no reading list for '{task}': {(done.stderr or done.stdout).strip()[-300:]}")
+        with open(out, encoding="utf-8") as f:
+            listed = json.load(f)["documents"]
+    named = {p["name"].partition(" > ")[0] for p in passages}
+    told = "\n".join(notes["left_out"] + notes["outdated"])
+    return [f"- {windows(d['path'])}: {'; '.join(d['why'])}" for d in listed if d["group"] in ("open", "tests")
+            and windows(d["path"]) not in named and windows(d["path"]) not in told]
+
+
+def write(requests, passages, notes):
+    parts = ["# Extract\n", "Copied from the sources by `extract.py`. The text between the marks is the source, word for word.\n",
+             "## Request\n"] + ["\n".join("- " + r for r in requests) + "\n"]
+    if passages:
+        parts.append("## Passages\n")
+    for n, p in enumerate(passages, 1):
+        longest = max([len(m) for m in re.findall(r"^\s*(~{3,})", p["text"], re.M)] + [3])
+        fence = "~" * (longest + 1)
+        parts.append(f"### {n}. {p['name']}\n\nLines {p['first']} to {p['last']}. {p['why']}\n\n{fence}\n{p['text']}\n{fence}\n")
+    for key, title in NOTES:
+        if notes[key]:
+            parts.append(f"## {title}\n\n" + "\n".join(notes[key]) + "\n")
+    return "\n".join(parts)
+
+
+def read(path):
+    """(requests, passages, notes) of an extract that this program wrote. Any other text in it is refused."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+    except OSError as problem:
+        print(f"extract: {path} cannot be read: {problem.strerror}")
+        sys.exit(2)
+    body = re.sub(r"\A---\n.*?\n---\n\n?", "", text.replace("\r\n", "\n"), count=1, flags=re.S)     # written at the save
+    passages = [{"name": m[2], "first": int(m[3]), "last": int(m[4]), "why": m[5], "text": m[7]} for m in PASSAGE.finditer(body)]
+    rest = PASSAGE.sub("", body)
+    held = {title: re.findall(r"^- .*$", part, re.M) for title, part in re.findall(r"^## (.+?)\n(.*?)(?=^## |\Z)", rest, re.M | re.S)}
+    notes = {key: held.get(title, []) for key, title in NOTES}
+    requests = [r[2:] for r in held.get("Request", [])]
+    if write(requests, passages, notes).strip() != body.strip():
+        raise Refused("it holds text that extract.py did not write, or its form was changed")
+    return requests, passages, notes
+
+
+def make(args):
+    try:
+        with open(args.list, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as problem:
+        print(f"extract: the list cannot be read: {problem}")
+        return 2
+    if not isinstance(data, dict):
+        print("extract: the list is not in the form this program asks for (see --help)")
+        return 2
+    unknown = set(data) - {"request", "task", "passages"} - {key for key, _t in NOTES if key != "unquoted"}
+    faults, passages = [f"'{k}' is not a part of a list" for k in sorted(unknown)], []
+    for row in data.get("passages") or []:
+        try:
+            passages.append(passage(row))
+        except Refused as fault:
+            faults.append(str(fault))
+    requests, before, notes = [], [], {key: [] for key, _t in NOTES}
+    try:
+        requests, notes = [one_line(data.get("request"), "'request'")], notes_of(data)
+        if args.command == "add":
+            old, before, held = read(args.extract)
+            requests = list(dict.fromkeys(old + requests))
+            notes = {key: list(dict.fromkeys(held[key] + notes[key])) for key in notes}
+        task = data.get("task") or next((q[6:] for q in requests if q.startswith("Task: ")), None)
+        if task:
+            requests = list(dict.fromkeys([f"Task: {one_line(task, 'task')}"] + requests))
+            notes["unquoted"] = unquoted(task, before + passages, notes)
+        elif TASK_FILE.search(args.extract):
+            raise Refused("'task' is missing: STEP PROJECT RUN, with --ticket NUMBER for a ticket. A task's extract accounts for its reading list")
+    except Refused as fault:
+        faults.append(str(fault))
+    if not passages and not notes["no_source"]:
+        faults.append("the list holds no passage and no 'no_source': an answer is the text, or that no source exists")
+    if faults:
+        print("\n".join("REFUSED  " + f for f in faults) + "\nNothing was written.")
+        return 1
+    joined = {(p["name"], p["first"], p["last"]): p for p in before + passages}
+    text = write(requests, list(joined.values()), notes)
+    with open(args.extract, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    print(f"WRITTEN  {args.extract}: {len(joined)} passages, {sum(len(p['text']) for p in joined.values())} characters of source text")
+    for n, p in enumerate(joined.values(), 1):
+        print(f"  {n}. {p['name']}, lines {p['first']} to {p['last']}: {p['why']}")
+    for key, title in NOTES:
+        for row in notes[key]:
+            print(f"  {title}: {row[2:]}")
+    return check(args)
+
+
+def check(args):
+    faults = []
+    try:
+        requests, passages, notes = read(args.extract)
+        if not requests:
+            faults.append("it does not name its request")
+        if TASK_FILE.search(args.extract) and not any(q.startswith("Task: ") for q in requests):
+            faults.append("it is the extract of a task, and does not account for the task's reading list")
+        if not passages and not notes["no_source"]:
+            faults.append("it holds no passage and does not say that no source exists")
+        for key in ("conflicts", "outdated", "left_out", "unquoted"):
+            for row in notes[key]:
+                for part in re.findall(r"[A-Z]:\\.*?\.\w+(?: > .+?)?(?= and [A-Z]:\\|: )", row) or [None]:
+                    if part is None:
+                        faults.append(f"{key}: no address in '{row}'")
+                    else:
+                        try:
+                            source(part.partition(" > ")[0])
+                        except Refused as fault:
+                            faults.append(str(fault))
+    except Refused as fault:
+        print(f"REFUSED  {fault}")
+        return 1
+    for n, p in enumerate(passages, 1):
+        try:
+            file, _mark, heading = p["name"].partition(" > ")
+            path, lines = source(file)
+            text = "\n".join(lines[p["first"] - 1:p["last"]])
+            if text != p["text"]:
+                raise Refused("the source says something else at these lines; the source or the extract was changed")
+            if heading:
+                section(path, lines, heading, (p["first"], p["last"]))
+        except Refused as fault:
+            faults.append(f"passage {n}, {p['name']}: {fault}")
+    print("\n".join("REFUSED  " + f for f in faults) if faults else
+          f"RIGHT  {len(passages)} passages are the same as their sources, word for word; every address exists.")
+    return 1 if faults else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("make", "add"):
+        p = commands.add_parser(name)
+        p.add_argument("list")
+        p.add_argument("extract")
+    commands.add_parser("check").add_argument("extract")
+    args = parser.parse_args()
+    sys.exit(check(args) if args.command == "check" else make(args))
+
+
+if __name__ == "__main__":
+    main()
