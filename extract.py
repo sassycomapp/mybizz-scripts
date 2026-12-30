@@ -66,6 +66,21 @@ def windows(path):
     return path[5].upper() + ":\\" + path[7:].replace("/", "\\")
 
 
+# At a save, mb-doc-check turns a document's path in running text into a link, and leaves code alone. An extract must stay as it
+# was written, so every path outside a passage is written as code.
+IN_TEXT = re.compile(r"(?<![\w`])(?:[A-Z]:\\[^`\n]*?\.\w+(?![\w\\])|[\w.~-]*/[\w./{}-]*\.md\b)")
+AS_CODE = re.compile(r"`([^`\n]*?[\\/][^`\n]*?\.\w+)`")
+FRONT = re.compile(r"\A---\n.*?\n---\n\n?", re.S)              # written at the save
+
+
+def coded(line):
+    return IN_TEXT.sub(lambda m: f"`{m[0]}`", line)
+
+
+def bare(line):
+    return AS_CODE.sub(r"\1", line)
+
+
 def source(address):
     """(path, lines) of a document an extract may quote."""
     path = os.path.realpath(disk(address))
@@ -124,7 +139,9 @@ def address(text):
 
 
 def one_line(text, what):
-    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    text = re.sub(r"\[([^\[\]]*)\]\([^()]*\)", r"\1", str(text or ""))           # a link becomes its words
+    text = re.sub(r"\s+", " ", re.sub(r"\[\[+|\]\]+|`", "", text)).strip()
+    text = re.sub(r"/mnt/([a-z])/[^\s`]*", lambda m: windows(m[0]), text)
     if not text:
         raise Refused(f"{what} is missing")
     return text
@@ -147,7 +164,9 @@ def passage(row):
     if heading is None:
         place, name = inside, windows(path)
     else:
-        heading = one_line(heading, f"{path}: 'heading'").lstrip("#").strip()
+        heading = re.sub(r"\s+", " ", str(heading)).strip().lstrip("#").strip()
+        if not heading:
+            raise Refused(f"{path}: 'heading' is missing")
         found = section(path, lines, heading, inside)
         if len(found) > 1:
             raise Refused(f"{path}: {len(found)} sections are called '{heading}', at lines "
@@ -195,16 +214,16 @@ def unquoted(task, passages, notes):
 
 def write(requests, passages, notes):
     parts = ["# Extract\n", "Copied from the sources by `extract.py`. The text between the marks is the source, word for word.\n",
-             "## Request\n"] + ["\n".join("- " + r for r in requests) + "\n"]
+             "## Request\n"] + ["\n".join("- " + coded(r) for r in requests) + "\n"]
     if passages:
         parts.append("## Passages\n")
     for n, p in enumerate(passages, 1):
         longest = max([len(m) for m in re.findall(r"^\s*(~{3,})", p["text"], re.M)] + [3])
         fence = "~" * (longest + 1)
-        parts.append(f"### {n}. {p['name']}\n\nLines {p['first']} to {p['last']}. {p['why']}\n\n{fence}\n{p['text']}\n{fence}\n")
+        parts.append(f"### {n}. {coded(p['name'])}\n\nLines {p['first']} to {p['last']}. {coded(p['why'])}\n\n{fence}\n{p['text']}\n{fence}\n")
     for key, title in NOTES:
         if notes[key]:
-            parts.append(f"## {title}\n\n" + "\n".join(notes[key]) + "\n")
+            parts.append(f"## {title}\n\n" + "\n".join(map(coded, notes[key])) + "\n")
     return "\n".join(parts)
 
 
@@ -216,10 +235,10 @@ def read(path):
     except OSError as problem:
         print(f"extract: {path} cannot be read: {problem.strerror}")
         sys.exit(2)
-    body = re.sub(r"\A---\n.*?\n---\n\n?", "", text.replace("\r\n", "\n"), count=1, flags=re.S)     # written at the save
-    passages = [{"name": m[2], "first": int(m[3]), "last": int(m[4]), "why": m[5], "text": m[7]} for m in PASSAGE.finditer(body)]
+    body = FRONT.sub("", text.replace("\r\n", "\n"), count=1)
+    passages = [{"name": bare(m[2]), "first": int(m[3]), "last": int(m[4]), "why": bare(m[5]), "text": m[7]} for m in PASSAGE.finditer(body)]
     rest = PASSAGE.sub("", body)
-    held = {title: re.findall(r"^- .*$", part, re.M) for title, part in re.findall(r"^## (.+?)\n(.*?)(?=^## |\Z)", rest, re.M | re.S)}
+    held = {title: [bare(r) for r in re.findall(r"^- .*$", part, re.M)] for title, part in re.findall(r"^## (.+?)\n(.*?)(?=^## |\Z)", rest, re.M | re.S)}
     notes = {key: held.get(title, []) for key, title in NOTES}
     requests = [r[2:] for r in held.get("Request", [])]
     if write(requests, passages, notes).strip() != body.strip():
@@ -272,8 +291,12 @@ def make(args):
     if not os.path.isdir(folder):
         print(f"REFUSED  no such folder: {folder}\nNothing was written.")
         return 1
+    front = None
+    if os.path.isfile(args.extract):                                                  # one made again keeps its identity
+        with open(args.extract, encoding="utf-8") as f:
+            front = FRONT.match(f.read())
     with open(args.extract, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+        f.write((front[0] if front else "") + text)
     print(f"WRITTEN  {args.extract}: {len(joined)} passages, {sum(len(p['text']) for p in joined.values())} characters of source text")
     for n, p in enumerate(joined.values(), 1):
         print(f"  {n}. {p['name']}, lines {p['first']} to {p['last']}: {p['why']}")
