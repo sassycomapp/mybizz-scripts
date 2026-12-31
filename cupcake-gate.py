@@ -34,13 +34,12 @@ CUPCAKE = HOME + "/.cupcake/bin/cupcake"
 FALLBACK = HOME + "/.config/cupcake/fallback/.cupcake"
 RULES = HOME + "/.config/cupcake/policies/claude/"
 SETTINGS = HOME + "/.claude/settings.json"
-LEDGER = "/mnt/c/mybizz/scripts/pdlf-sql.sh"
+DEV = "/mnt/c/dev"
 SECONDS = 45          # for one judgement, once its turn has come
 AT_ONCE = 3           # judgements that run at the same time
 QUEUE = "/tmp/mybizz-cupcake-gate"    # the turns, and the agents about to start. The sandbox closes it to commands
-AGENTS_PER_TASK = 8   # for one PDLF task; outside a PDLF run, for one session
-TASKS_TOGETHER = 3    # tasks of one step that may run side by side, each with its 8 agents
-AGENTS = ("controller", "orchestrator", "librarian", "qc")
+AGENTS_PER_SESSION = 8     # outside a project workspace; inside one there is no number
+AGENTS = ("librarian", "qc")
 WORKSPACES = {"projects-cs": "dev-mb-3-cs", "projects-fda": "dev-mb-1-fda", "projects-subs": "dev-mb-2-subs",
               "projects-ecom": "dev-mb-4-ecom", "projects-mgmt": "dev-mb-5-mgmt"}
 SHELLS = {"bash", "sh", "zsh", "dash"}
@@ -227,6 +226,7 @@ class Facts:
         self.cwd = cwd or "/"
         self.vars = {"HOME": HOME, "USER": "dev-p", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
         self.writes, self.reads, self.commands, self.hosts, self.sql, self.searches, self.listings = [], [], [], [], [], [], []
+        self.through, self.listed = [], []                       # folders searched through whole; places whose names are shown
         self.found, self.test, self.names = [], False, False      # what may be a secret behind a wildcard or a search
 
     def expand(self, text):
@@ -307,11 +307,17 @@ class Facts:
             except OSError:
                 pass
 
-    def search(self, folder, names=False):
-        """A search through a folder: of its texts, or of the names of its files only."""
+    def search(self, folder, names=False, deep=True):
+        """A search through a folder: of its texts, or of the names of its files only. Not deep: of the files directly in it."""
         parts = str(folder or ".").replace("\\", "/").split("/")
         plain = parts[:next((i for i, p in enumerate(parts) if re.search(r"[*?\[{]", p)), len(parts))]    # up to the first wildcard
-        (self.listings if names else self.searches).append(self.place("/".join(plain) or ("/" if parts[0] == "" else "."))["path"])
+        name = "/".join(plain) or ("/" if parts[0] == "" else ".")
+        if names or not os.path.isfile(self.named(name)):                   # one named file is read, not searched through
+            (self.listings if names else self.searches).append(self.place(name)["path"])
+            while len(parts) > 1 and parts[-1] in ("", "*", "**"):
+                parts.pop()
+            if deep and not names and not re.search(r"[*?\[{].*\.|\..*[*?\[{]", parts[-1]):      # x/*.md names files, x/* also folders
+                self.through.append(self.place("/".join(parts) or "/")["path"])
 
     # ---- shell
 
@@ -413,7 +419,9 @@ class Facts:
             if files and "-n" in args[:args.index(files[0])]:
                 return self.read(files[0])                       # a check of the spelling runs nothing
             if not files or "-s" in args:
-                return self.shell(stdin, depth + 1, windows) if stdin else None
+                if stdin is None:                                # its command comes from a pipe or a file
+                    self.commands.append({"prog": prog, "sub": "", "args": args, "line": " ".join(argv), "env": env, "runner": ""})
+                return self.shell(stdin or "", depth + 1, windows)
             at = args.index(files[0])
             runner, where, prog, args = prog, files[0], os.path.basename(files[0]).lower(), args[at + 1:]
         elif re.match(r"^(python|node|perl|ruby|bun|deno)[\d.]*$", prog):
@@ -446,11 +454,58 @@ class Facts:
                 i += 2 if args[i] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
             sub, rest = (args[i] if i < len(args) else ""), args[i + 1:]
         entry = {"prog": prog, "sub": sub.lower(), "args": rest if prog == "git" else args, "line": " ".join([prog] + args)[:4000],
-                 "env": env, "runner": runner, "file": self.place(where)["path"] if "/" in where else ""}
+                 "env": env, "runner": runner, "file": self.place(where)["path"] if "/" in where or runner else ""}
+        if prog == "git":
+            entry.update(self.git(args[:i], entry["sub"], rest))
         if prog.endswith(".exe"):
             entry["exe"] = True
         self.commands.append(entry)
         self.effects(prog, args, plain, stdin, depth)
+
+    def git(self, options, sub, rest):
+        """What Git would remove or show, and the files that a checkout names."""
+        base = self.cwd
+        for j, a in enumerate(options[:-1]):
+            if a == "-C":
+                base = os.path.normpath(os.path.join(base, self.named(options[j + 1]) if options[j + 1][:1] == "~" else options[j + 1]))
+        there = lambda a: os.path.join(base, a)
+        cut = rest.index("--") if "--" in rest else len(rest)
+        plain = [a for a in rest if a != "--" and not a.startswith("-")]
+        if sub == "checkout":
+            return {"paths": [a for j, a in enumerate(rest) if a in plain and (not j or rest[j - 1] not in ("-b", "-B", "--orphan"))
+                              and (re.match(r"\.{0,2}/|:|.*[*?\[]", a) or os.path.exists(there(a)))]}
+        if sub in ("rm", "mv") and not {"--cached", "-n", "--dry-run"} & set(rest):
+            for a in plain[:-1] if sub == "mv" else plain:
+                self.write(there(a), "delete")
+            if sub == "mv" and len(plain) > 1:
+                self.write(there(plain[-1]), "mv")
+        names = any(a.split("=")[0] in ("--stat", "--name-only", "--name-status", "--numstat", "--shortstat", "--no-patch", "--quiet")
+                    for a in rest)
+        patch = any(a in ("-p", "-u", "--patch") for a in rest)
+        if sub == "grep" or (sub == "cat-file" and not {"-t", "-s", "-e"} & set(rest)) \
+                or (sub in ("show", "diff") and (patch or not names)) or (sub == "log" and patch):
+            root = base
+            while root != "/" and not os.path.exists(os.path.join(root, ".git")):
+                root = os.path.dirname(root)
+            skip = sub == "grep" and not {"-e", "-f"} & set(rest)        # the first word is what is looked for
+            found = []
+            for j, a in enumerate(rest):
+                if a == "--" or a.startswith("-"):
+                    continue
+                if skip:
+                    skip = False
+                elif j > cut:
+                    found.append(there(a))
+                elif ":" in a and not a.startswith(":"):
+                    name = a.split(":", 1)[1]
+                    found.append(os.path.join(base if name.startswith("./") or root == "/" else root, name))
+                elif os.path.exists(there(a)):
+                    found.append(there(a))
+            for path in found or [base]:
+                self.read(path)
+                if sub == "grep" or not found:                   # without a path, Git shows the whole folder
+                    self.search(path)
+        return {}
 
     def effects(self, prog, args, plain, stdin, depth):
         """What one command would write, read and contact."""
@@ -521,6 +576,9 @@ class Facts:
                     names = [args[j + 1] for j, b in enumerate(args[:-1]) if b in ("-name", "-iname", "-path")] or ["*"]
                     for n in names:
                         self.command([b.replace("{}", os.path.join(start[0], n)) for b in args[i + 1:end]], None, depth + 1, False)
+        elif prog in ("ls", "dir", "tree"):
+            for a in plain or ["."]:
+                self.listed += [self.place(one)["path"] for one in braces(a)]
         elif prog == "dropdb":
             self.sql.append("drop database x")
         elif prog in CONTAINERS:                                 # a database program inside a container
@@ -549,6 +607,10 @@ class Facts:
             for a in (plain if any(a in ("-e", "-f", "--regexp", "--file") for a in args) else plain[1:]) or ["."]:
                 self.search(a)
                 self.look(a, chosen(prog, args))
+        elif prog in ("grep", "egrep", "fgrep"):
+            for a in plain[1:]:
+                if re.search(r"[*?\[]", a):
+                    self.search(a, deep=False)
 
         if prog in DATABASE and not (prog == "gbrain" and self.commands[-1]["sub"] in LOOKING):
             text = " ".join(args) + "\n" + (stdin or "")
@@ -676,7 +738,7 @@ def receiver(call, given):
     """Which agent a message goes to, from Claude Code's own record of the session."""
     to, session = str(given.get("to") or given.get("recipient") or ""), str(call.get("session_id") or "")
     if to == "main":
-        return "controller"
+        return "claude"
     if re.fullmatch(r"[\w-]+", to) and re.fullmatch(r"[\w-]+", session):
         for path in glob.glob("%s/.claude/projects/*/%s/subagents/**/agent-%s.meta.json" % (HOME, session, to), recursive=True):
             try:
@@ -688,58 +750,21 @@ def receiver(call, given):
     return "unknown"
 
 
-def under_way(slug):
-    """When the task under way began, and the open tasks of its step, the running ones first: from the ledger. A task begins
-    when the one before it was closed, or when its map was recorded."""
-    done = subprocess.run(["bash", LEDGER, """
-        WITH t AS (SELECT * FROM tasks WHERE project_slug = '%s' AND status <> 'superseded')
-        SELECT 'since', coalesce(floor(extract(epoch FROM max(greatest(created_at, completed_at)))), 0) FROM t;
-        WITH t AS (SELECT * FROM tasks WHERE project_slug = '%s' AND status <> 'superseded'),
-             l AS (SELECT run, step_number, ticket FROM t ORDER BY greatest(created_at, started_at, completed_at) DESC, id DESC LIMIT 1)
-        SELECT 'task', t.status, t.run, t.step_number, t.ticket, t.task_no, t.title FROM t JOIN l USING (run, step_number, ticket)
-        WHERE t.status <> 'complete' ORDER BY t.status = 'in_progress' DESC, t.task_no;""" % (slug, slug)],
-                          capture_output=True, text=True, timeout=20)
-    if done.returncode:
-        raise OSError("the ledger gave no answer")
-    rows = [line.split("|", 6) for line in done.stdout.split("\n") if line]
-    return float(rows[0][1]), [dict(zip(("status", "run", "step", "ticket", "no", "title"), r[1:])) for r in rows[1:]]
-
-
-def names_opus(slug, task):
-    """Whether the recorded task map names Opus for this task: the key "model" of the task holds the word opus."""
-    import yaml
-    for path in glob.glob("/mnt/c/dev/dev-%s/%s-project-library/pdlf-outputs/*/tasks/*map.yaml" % (slug, slug)):
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-        step = str(data.get("step")).upper().zfill(2)
-        if (str(data.get("project")), str(data.get("run")), step, str(data.get("ticket") or "")) == (slug, task["run"], task["step"], task["ticket"]):
-            return any(str(t.get("task")) == task["no"] and str(t.get("title")) == task["title"]
-                       and "opus" in json.dumps(t.get("model") or "").lower() for t in data["tasks"])
-    return False
-
-
 def limits(call, project):
-    """How many agents were started for the task under way (outside a PDLF run: in this session), and whether Opus is allowed."""
-    session, opus = str(call.get("session_id") or ""), "opus" in str((call.get("tool_input") or {}).get("model")).lower()
-    pretended = {"test": 0, "test-last-agent": AGENTS_PER_TASK - 1, "test-limit-reached": AGENTS_PER_TASK, "test-opus-in-map": 0}
-    if session in pretended:                                      # only for the rule tests; a real session has a long code
-        return {"started": pretended[session], "agents": AGENTS_PER_TASK, "opus": session == "test-opus-in-map"}
-    since, allowed, together = 0, False, 1
+    """How many agents this session has started. In a project workspace there is no number."""
+    session = str(call.get("session_id") or "")
     if project:
-        try:
-            since, tasks = under_way(project[4:])
-            now = [t for t in tasks if t["status"] == "in_progress"] or tasks[:1]
-            together = max(1, min(TASKS_TOGETHER, len(now)))
-            allowed = opus and any(names_opus(project[4:], t) for t in now)
-        except Exception:                                        # unknown: the whole session counts, and no Opus
-            since, allowed, together = 0, False, 1
+        return {}
+    pretended = {"test": 0, "test-last-agent": AGENTS_PER_SESSION - 1, "test-limit-reached": AGENTS_PER_SESSION}
+    if session in pretended:                                      # only for the rule tests; a real session has a long code
+        return {"started": pretended[session], "agents": AGENTS_PER_SESSION}
     times = []
     if re.fullmatch(r"[\w-]+", session):
         times = [os.path.getmtime(p) for p in glob.glob("%s/.claude/projects/*/%s/subagents/**/*.meta.json" % (HOME, session), recursive=True)]
     # Agents allowed a moment ago, of which Claude Code has no record yet: several can be started in one message
     recent = [t for t in promised(session) if t > time.time() - 120]
     waiting = max(0, len(recent) - sum(t >= min(recent) for t in times)) if recent else 0
-    return {"started": sum(t >= since for t in times) + waiting, "agents": AGENTS_PER_TASK * together, "opus": allowed}
+    return {"started": len(times) + waiting, "agents": AGENTS_PER_SESSION}
 
 
 def promised(session):
@@ -750,25 +775,20 @@ def promised(session):
         return []
 
 
-def handed(call, project, place):
-    """The files that the job sheets of the step under way hand over whole: their outputs and their documents under `full`."""
-    if call.get("session_id") == "test":                          # only for the rule tests
-        return ["/mnt/c/dev/dev-mb-1-fda/mb-1-fda-project-library/docs-local/handed-over.md"]
-    sheets = glob.glob("/mnt/c/dev/%s/*-project-library/pdlf-outputs/*/tasks/*task-[0-9][0-9].yaml" % project)
-    if not sheets:
-        return []
-    folder, found = os.path.dirname(max(sheets, key=os.path.getmtime)), set()
-    for sheet in sheets:
-        if os.path.dirname(sheet) != folder:
-            continue
-        part = ""
-        with open(sheet, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                key = re.match(r"^[\s-]*([a-z_]+):", line)
-                part = key.group(1) if key else part
-                if part in ("outputs", "full"):
-                    found.update(place(p)["path"] for p in re.findall(r"/mnt/c/[^\s,\]\"']+", line))
-    return sorted(found)
+def under_way(call, project, place):
+    """The folder of the step under way, and the files outside it that the step makes or changes: from the newest list that
+    pdlf-task.py start wrote, one path on each line. Without a list the folder is empty."""
+    pretended = {"test": (DEV + "/dev-mb-1-fda/mb-1-fda-project-library/pdlf-outputs/c23",
+                          [DEV + "/dev-mb-1-fda/mb-1-fda-project-library/docs-local/handed-over.md"]), "test-no-step": ("", [])}
+    if call.get("session_id") in pretended:                       # only for the rule tests
+        return pretended[call["session_id"]]
+    lists = glob.glob("%s/%s/*-project-library/pdlf-outputs/*/qc/*-work.txt" % (DEV, project))
+    if not lists:
+        return "", []
+    newest = max(lists, key=os.path.getmtime)
+    with open(newest, encoding="utf-8", errors="replace") as f:
+        handed = sorted({place(line)["path"] for line in f.read().split("\n") if line.startswith("/")})
+    return place(os.path.dirname(os.path.dirname(newest)))["path"], handed
 
 
 def settings():
@@ -821,7 +841,10 @@ def facts_of(call):
                 f.read(str(given[key]))
         if tool != "Read":
             pattern = str(given.get("pattern") or "") if tool == "Glob" else ""
-            f.search(pattern if re.match(r"^(/|~|[A-Za-z]:)", pattern) else os.path.join(str(given.get("path") or cwd), pattern), names=tool == "Glob")
+            whole = pattern if re.match(r"^(/|~|[A-Za-z]:)", pattern) else os.path.join(str(given.get("path") or cwd), pattern)
+            f.search(whole, names=tool == "Glob")
+            if tool == "Glob":
+                f.listed.append(f.place(whole)["path"])
             if tool == "Grep":
                 f.look(str(given.get("path") or cwd), chosen("grep", ["--%s=%s" % (k, given[k]) for k in ("glob", "type") if given.get(k)]))
 
@@ -829,18 +852,22 @@ def facts_of(call):
     if kind in AGENTS:
         actor = kind
     else:
-        actor = "subagent" if call.get("agent_id") else "developer"
+        actor = ""
     opened = os.environ.get("CLAUDE_PROJECT_DIR") or cwd          # the folder the session was opened in
     start = f.place(opened)["path"]
     m = re.match(r"^/mnt/c/dev/(dev-mb-\d-[a-z]+)(?:/|$)", start)
     project = m.group(1) if m else next((p for w, p in WORKSPACES.items()
                                          if re.match(r"^/home/dev-p/claude-workspace/" + w + r"(/|$)", f.named(opened).lower())), "")
+    if not actor:                                                 # the session itself has no kind and no code
+        actor = "subagent" if kind or call.get("agent_id") else "claude" if project else "developer"
+    step, handed = under_way(call, project, f.place) if project and actor != "librarian" else ("", [])
     kept = closed(call, f) if f.found else None
     found = sorted({p.lower() for p in f.found if not kept(p.lower())}) if kept else []
     keeper = bool(re.match(r"^/home/dev-p/claude-workspace/projects-cupcake(/|$)", f.named(opened).lower()))   # the only session that drafts rules
     return {"actor": actor, "agent_type": kind, "project": project, "rulekeeper": keeper,
-            "handed": handed(call, project, f.place) if project and actor in ("subagent", "qc") else [], "writes": f.writes, "reads": f.reads,
+            "step": step, "handed": handed, "writes": f.writes, "reads": f.reads,
             "commands": f.commands, "hosts": f.hosts, "sql": f.sql, "edits": edits, "searches": f.searches, "listings": f.listings,
+            "through": f.through, "listed": f.listed,
             "found": found,
             "to": receiver(call, given) if tool == "SendMessage" else "",
             "limits": limits(call, project) if tool in ("Agent", "Task") else {}}

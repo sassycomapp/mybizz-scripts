@@ -26,11 +26,11 @@ HEAD = """# Mybizz Division: System Map
 | System | What it gives a step | Where its facts are |
 |---|---|---|
 | PDLF | The steps, their order and how each is run and closed | {a01}; {discipline} |
-| The ledger | Where every run, step, task and gate stands. Its lock refuses a start without a job sheet and a close without its passes | {ledger} |
-| The Agency | The task map from the Controller, the rules from the Librarian, the inspection and release by the QC | {agency} |
+| The ledger | Where every run, step, ticket and gate stands. Its lock refuses to close a step that the QC has not passed | {ledger} |
+| The Agency | The rules from the Librarian, the inspection and the lock by the QC | {agency} |
 | `project-library-global` | The rules, features, tests and Anvil manuals every product shares | {structure} |
 | The project library | What the product varies, its tickets, and what each step produced | {projects} |
-| Links and GBrain | The way from a task to every document that governs it. The files are the source; GBrain is the index | {linking} |
+| Links and GBrain | The way from a step to every document that governs it. The files are the source; GBrain is the index | {linking} |
 | Skills | The method of a piece of work | {catalogue} |
 | The test suite | The proof that a result is right | {tests} |
 | The theme | Every component, colour and size of a screen | {screens} |

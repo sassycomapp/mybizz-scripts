@@ -5,18 +5,18 @@
   python3 /mnt/c/mybizz/scripts/extract.py add LIST EXTRACT      the same, added to an extract that exists
   python3 /mnt/c/mybizz/scripts/extract.py check EXTRACT         compare every passage with its source, as it is now
   python3 /mnt/c/mybizz/scripts/extract.py saved PROJECT WORDS / OTHER WORDS     the saved extracts of a project on these words
+  python3 /mnt/c/mybizz/scripts/extract.py copy SAVED EXTRACT    a saved extract of an earlier step, into the folder of this step
 
 Extracts are saved in the project library, pdlf-outputs/{step}/librarian/, and their names end with -extract.md. saved looks
 in every step. It compares each passage with its source and says which still stand and where; one that does not is never used.
+copy takes over the passages that still stand and names those that do not: they are fetched from their source with add.
 
 Each file is small and holds one subject, so that an agent opens only what its piece of work needs: make refuses a file of
-more than 30,000 characters. The files of a task are task-NN-extract.md, which holds what governs the whole task and
-accounts for its reading list, and task-NN-SUBJECT-extract.md beside it, made first.
+more than 30,000 characters. Its name says what is in it: {slug}-{step folder}-{run}-{subject}-extract.md, and for a ticket
+{slug}-{step folder}-{run}-{ticket}-{subject}-extract.md.
 
 LIST is a YAML file. The Librarian names the passages; this program copies them, so no rule passes through an agent's words:
   request: ...                          the work and its output, or the question
-  task: 35 mb-1-fda app1 --ticket 05    for a task of a PDLF step, where it is required; --ticket NUMBER again for each further
-                                        ticket. The program names every document of its reading list that is not quoted, so that none is dropped in silence
   passages:
     - from: C:\\...\\document.md          or /mnt/c/...
       heading: 1.6 Reschedule and cancel    the words of the heading, without #; the section with its subsections
@@ -29,7 +29,7 @@ LIST is a YAML file. The Librarian names the passages; this program copies them,
 A list holds at least one passage or one no_source.
 check refuses a passage that differs from its source by one character, an address that does not exist, a text that this
 program did not write, and an extract without an answer. Exit code 0: right. 1: refused, with every reason. 2: could not run."""
-import argparse, glob, importlib.util, json, os, re, subprocess, sys, tempfile
+import argparse, glob, importlib.util, os, re, sys
 
 import yaml
 
@@ -40,7 +40,6 @@ NOTES = (("conflicts", "Conflicts"), ("outdated", "Out of date"), ("left_out", "
          ("unquoted", "On the reading list and not quoted"))
 
 
-TASK_FILE = re.compile(r"task-\d+-extract\.md$")          # the file name of a task's extract; a question's extract has another
 ONE_FILE = 30_000                                          # characters: about 8,000 tokens, which one opening gives whole
 
 
@@ -213,24 +212,6 @@ def notes_of(data):
     return out
 
 
-def unquoted(task, passages, notes):
-    """The documents on the reading list of a task that the extract neither quotes nor names as left out."""
-    words = str(task).split()
-    if len(words) < 3 or len(words) % 2 == 0 or set(words[3::2]) - {"--ticket"} or not re.fullmatch(r"[\w -]+", str(task)):
-        raise Refused("'task' is: STEP PROJECT RUN, or STEP PROJECT RUN --ticket NUMBER, with --ticket NUMBER again for each further ticket")
-    with tempfile.TemporaryDirectory() as folder:
-        out = os.path.join(folder, "list.json")
-        done = subprocess.run([sys.executable, os.path.join(HERE, "reading-list.py"), *words, "--json", out], capture_output=True, text=True)
-        if done.returncode or not os.path.exists(out):
-            raise Refused(f"no reading list for '{task}': {(done.stderr or done.stdout).strip()[-300:]}")
-        with open(out, encoding="utf-8") as f:
-            listed = json.load(f)["documents"]
-    named = {p["name"].partition(" > ")[0] for p in passages}
-    told = "\n".join(notes["left_out"] + notes["outdated"])
-    return [f"- {windows(d['path'])}: {'; '.join(d['why'])}" for d in listed if d["group"] in ("open", "built", "tests")
-            and windows(d["path"]) not in named and windows(d["path"]) not in told]
-
-
 def write(requests, passages, notes):
     parts = ["# Extract\n", "Copied from the sources by `extract.py`. The text between the marks is the source, word for word.\n",
              "## Request\n"] + ["\n".join("- " + coded(r) for r in requests) + "\n"]
@@ -265,17 +246,6 @@ def read(path):
     return requests, passages, notes
 
 
-def subjects(extract):
-    """(passages, notes) of the files by subject that stand beside a task's extract."""
-    passages, notes = [], {key: [] for key, _t in NOTES}
-    if TASK_FILE.search(extract):
-        for path in sorted(glob.glob(glob.escape(extract[:-len("extract.md")]) + "*-extract.md")):
-            _requests, held, told = read(path)
-            passages += held
-            notes = {key: notes[key] + told[key] for key in notes}
-    return passages, notes
-
-
 def make(args):
     try:
         with open(args.list, encoding="utf-8") as f:
@@ -286,7 +256,7 @@ def make(args):
     if not isinstance(data, dict):
         print("extract: the list is not in the form this program asks for (see --help)")
         return 2
-    unknown = set(data) - {"request", "task", "passages"} - {key for key, _t in NOTES if key != "unquoted"}
+    unknown = set(data) - {"request", "passages"} - {key for key, _t in NOTES if key != "unquoted"}
     faults, passages = [f"'{k}' is not a part of a list" for k in sorted(unknown)], []
     for row in data.get("passages") or []:
         try:
@@ -300,13 +270,6 @@ def make(args):
             old, before, held = read(args.extract)
             requests = list(dict.fromkeys(old + requests))
             notes = {key: list(dict.fromkeys(held[key] + notes[key])) for key in notes}
-        task = data.get("task") or next((q[6:] for q in requests if q.startswith("Task: ")), None)
-        if task:
-            requests = list(dict.fromkeys([f"Task: {one_line(task, 'task')}"] + requests))
-            beside, told = subjects(args.extract)
-            notes["unquoted"] = unquoted(task, before + passages + beside, {key: notes[key] + told[key] for key in ("left_out", "outdated")})
-        elif TASK_FILE.search(args.extract):
-            raise Refused("'task' is missing: STEP PROJECT RUN, with --ticket NUMBER for a ticket. A task's extract accounts for its reading list")
     except Refused as fault:
         faults.append(str(fault))
     if not passages and not notes["no_source"]:
@@ -315,9 +278,13 @@ def make(args):
         print("\n".join("REFUSED  " + f for f in faults) + "\nNothing was written.")
         return 1
     joined = {(p["name"], p["first"], p["last"]): p for p in before + passages}
-    text = write(requests, list(joined.values()), notes)
+    return save(args, requests, list(joined.values()), notes)
+
+
+def save(args, requests, passages, notes):
+    text = write(requests, passages, notes)
     folder = os.path.dirname(os.path.abspath(args.extract))
-    if HOME.search(folder + "/") and os.path.isdir(os.path.dirname(folder)):      # the step's folder exists; its librarian folder may not
+    if HOME.search(folder + "/") and re.search(r"/[a-g]\d\d[a-z]?/librarian$", folder) and os.path.isdir(os.path.dirname(os.path.dirname(folder))):   # a step's folder is made when it is first needed
         os.makedirs(folder, exist_ok=True)
     if not os.path.isdir(folder):
         print(f"REFUSED  no such folder: {folder}\nNothing was written.")
@@ -332,13 +299,40 @@ def make(args):
         return 1
     with open(args.extract, "w", encoding="utf-8", newline="\n") as f:
         f.write((front[0] if front else "") + text)
-    print(f"WRITTEN  {args.extract}: {len(joined)} passages, {sum(len(p['text']) for p in joined.values())} characters of source text")
-    for n, p in enumerate(joined.values(), 1):
+    print(f"WRITTEN  {args.extract}: {len(passages)} passages, {sum(len(p['text']) for p in passages)} characters of source text")
+    for n, p in enumerate(passages, 1):
         print(f"  {n}. {p['name']}, lines {p['first']} to {p['last']}: {p['why']}")
     for key, title in NOTES:
         for row in notes[key]:
             print(f"  {title}: {row[2:]}")
     return check(args)
+
+
+def copy(args):
+    """A saved extract of an earlier step, with what still stands of it, into this step's folder."""
+    try:
+        requests, passages, notes = read(args.saved)
+    except Refused as fault:
+        print(f"REFUSED  {fault}")
+        return 1
+    if os.path.exists(args.extract):
+        print(f"REFUSED  it exists already: {args.extract}\nNothing was written.")
+        return 1
+    kept, gone = [], []
+    for p in passages:
+        stands, place = standing(p)
+        if stands:
+            first, last = map(int, re.findall(r"\d+", place))
+            kept.append(dict(p, first=first, last=last))
+        else:
+            gone.append(f"FETCH AGAIN  {p['name']}: {place}. {p['why']}")
+    gone += [f"SEARCH AGAIN  no source was found for: {row[2:]}" for row in notes["no_source"]]
+    if not kept:
+        print("\n".join(gone) + "\nNothing of it still stands, so nothing was written.")
+        return 1
+    code = save(args, requests, kept, dict({key: [] for key, _t in NOTES}, conflicts=notes["conflicts"], outdated=notes["outdated"]))
+    print("\n".join(gone))
+    return code
 
 
 def check(args):
@@ -347,8 +341,6 @@ def check(args):
         requests, passages, notes = read(args.extract)
         if not requests:
             faults.append("it does not name its request")
-        if TASK_FILE.search(args.extract) and not any(q.startswith("Task: ") for q in requests):
-            faults.append("it is the extract of a task, and does not account for the task's reading list")
         if not passages and not notes["no_source"]:
             faults.append("it holds no passage and does not say that no source exists")
         for key in ("conflicts", "outdated", "left_out", "unquoted"):
@@ -440,11 +432,14 @@ def main():
         p.add_argument("list")
         p.add_argument("extract")
     commands.add_parser("check").add_argument("extract")
+    p = commands.add_parser("copy")
+    p.add_argument("saved")
+    p.add_argument("extract")
     look = commands.add_parser("saved")
     look.add_argument("project")
     look.add_argument("words", nargs="+")
     args = parser.parse_args()
-    sys.exit({"check": check, "saved": saved}.get(args.command, make)(args))
+    sys.exit({"check": check, "saved": saved, "copy": copy}.get(args.command, make)(args))
 
 
 if __name__ == "__main__":

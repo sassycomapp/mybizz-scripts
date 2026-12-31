@@ -28,7 +28,7 @@ for draft in "$DRAFTS"/*.md; do
   [ -f "$draft" ] || continue
   name="$(basename "$draft" .md)"
   case "$name" in
-    controller|orchestrator|librarian|qc) ;;
+    librarian|qc) ;;
     claude-global|claude-global.base) continue ;;
     *) echo "   FAILED    $name is not an agent of the Agency"; FAILED=1; continue ;;
   esac
@@ -84,8 +84,8 @@ def change(path, make):
 change(settings, lambda d: d.setdefault("env", {}).update(CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH="4"))
 print("   in place  how deep agents may start agents: 4")
 for name in ("CS", "FDA", "Ecom", "Subs", "Mgmt"):
-    change(f"{workspaces}/Projects-{name}/.claude/settings.local.json", lambda d: d.update(agent="controller"))
-    print(f"   in place  Projects-{name}: a new session is the Controller")
+    change(f"{workspaces}/Projects-{name}/.claude/settings.local.json", lambda d: d.pop("agent", None))
+    print(f"   in place  Projects-{name}: a new session is Claude itself")
 E
 [ $? = 0 ] || { echo "   FAILED    settings"; FAILED=1; }
 

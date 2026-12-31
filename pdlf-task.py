@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
-"""The tasks of a PDLF step: their map, their job sheets, their pass and their close. The one way a task is recorded.
+"""The lock of a PDLF step. Claude does the step; only the QC closes it.
 
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py map MAP          records the step's task map (the Controller)
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py sheet SHEET      records a task's job sheet (the Orchestrator)
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py start SHEET      starts the task (the subagent that does it)
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py check SHEET      the evidence check (the same subagent)
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py pass SHEET VERDICT       records the verdict on the finished work (the QC)
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py close SHEET      closes the task, after checking everything again (the QC)
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py show PROJECT RUN [STEP]  the tasks and where they stand
-  python3 /mnt/c/mybizz/scripts/pdlf-task.py progress PROJECT         writes the project's step progress log
+  python3 /mnt/c/mybizz/scripts/pdlf-task.py start PROJECT RUN STEP [TICKET] [FILE ...]    the session begins the step
+  python3 /mnt/c/mybizz/scripts/pdlf-task.py finish PROJECT RUN STEP [TICKET]              the session says the step is ready for the QC
+  python3 /mnt/c/mybizz/scripts/pdlf-task.py inspect PROJECT RUN STEP [TICKET]             the QC sees what it looks at
+  python3 /mnt/c/mybizz/scripts/pdlf-task.py verdict PROJECT RUN STEP [TICKET] VERDICT     the QC records its verdict. Without a fault the step is locked
+  python3 /mnt/c/mybizz/scripts/pdlf-task.py show PROJECT RUN [STEP]                       where the steps stand
+  python3 /mnt/c/mybizz/scripts/pdlf-task.py progress PROJECT                              writes the project's step progress log
 
-Every command that records something also writes the step progress log, {project}-project-library/step-progress-log.md: the
-tasks of the step under way, for David to read. It is a view of the ledger; nothing reads it back.
+FILE is a document of the project, outside the step's output folder, that the step makes or changes. The session may open it from
+then on, and start may be given again with more files. A file that the session writes with a file tool is added by itself.
+A ticket is one piece of work from Step 35 to Step 39, and any of these steps names it.
+The QC looks twice at most: at the whole work, then at the corrections. After that the step waits for David.
 
-The forms of the map, the job sheet and the verdict stand at the top of check-task.py.
+Every command that records something also writes the step progress log, {project}-project-library/step-progress-log.md, for David
+to read. It is a view of the ledger; nothing reads it back. The form of the verdict stands at the top of check-task.py.
 
 Who runs a command is read from Claude Code's own record, never from what the caller says. The program signs in to the
 ledger as pdlf_checker; the ledger refuses what is not allowed, whatever this program does.
 Exit code 0: done. 1: refused. 2: it could not run, and nothing was recorded as passed."""
-import datetime, glob, importlib.util, json, os, re, subprocess, sys, time
-
-import yaml
+import datetime, glob, hashlib, importlib.util, json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PSQL = r"C:\Program Files\PostgreSQL\15\bin\psql.exe"
-AGENTS = {"controller": "the Controller", "orchestrator": "the Orchestrator", "librarian": "the Librarian", "qc": "the QC"}
+DEV = os.environ.get("MB_DEV") or "/mnt/c/dev" if os.environ.get("MB_LEDGER_TEST") else "/mnt/c/dev"
+GATE_STEPS = ("16", "21", "26", "34", "44", "46")   # their receipt is written after David's approval
+LOOKS = 2                                     # how often the QC looks at one piece of work
 
 
 def load(name):
@@ -56,27 +57,85 @@ def sql(text):
         if lock:
             raise Refused(lock[0].strip())
         raise ct.CannotRun("the ledger refused the command: " + (run.stderr or run.stdout).strip()[-300:])
-    return [line.split("|") for line in run.stdout.replace("\r", "").split("\n") if line and not re.match(r"^(INSERT|UPDATE) ", line)]
+    return [line.split("|") for line in run.stdout.replace("\r", "").split("\n") if line and not re.match(r"^(INSERT|UPDATE|BEGIN|COMMIT)\b", line)]
 
 
 def q(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def where(data, task=True):
-    text = f"project_slug = {q(data['project'])} AND run = {q(data['run'])} AND step_number = {q(step(data))} AND ticket = {q(data.get('ticket') or '')}"
-    return text + (f" AND task_no = {int(data['task'])}" if task else "") + " AND status <> 'superseded'"
+# ---------------------------------------------------------------- the piece of work
+
+class Work:
+    """One step of a run, or one ticket of the build loop, which the ledger holds under Step 39."""
+    def __init__(self, project, run, step, ticket=""):
+        if not all(re.fullmatch(r"[A-Za-z0-9-]+", w) for w in (project, run, step)) or not re.fullmatch(r"[A-Za-z0-9-]*", ticket):
+            raise Refused("a project, a run, a step and a ticket are written with letters, digits and hyphens only")
+        step = step.upper().zfill(2)
+        if (step in ct.TICKET_STEPS) != bool(ticket):
+            raise Refused("a ticket is named with Steps 35 to 40B, and with no other step")
+        self.asked = [project, run, step] + ([ticket] if ticket else [])
+        self.project, self.run, self.ticket, self.step = project, run, ticket, "39" if ticket else step
+        self.steps = ct.TICKET_STEPS if ticket else (step,)
+        self.library = f"{DEV}/dev-{project}/{project}-project-library"
+        self.folder = ct.folder_of(self.step)[0]
+        self.home = f"{self.library}/pdlf-outputs/{self.folder}"
+        self.name = f"{project}-{self.folder}-{run}" + (f"-{ticket}" if ticket else "")
+        self.list, self.looks = f"{self.home}/qc/{self.name}-work.txt", f"{self.home}/qc/{self.name}-looks.txt"
+        self.place = f"project_slug = {q(project)} AND run = {q(run)} AND step_number = {q(self.step)} AND ticket = {q(ticket)}"
+        self.where = self.place + " AND status <> 'superseded'"
+        self.title = f"Step {self.step}" + (f", ticket {ticket}" if ticket else "")
+
+    def row(self):
+        found = sql("SELECT task_no, status, coalesce(session, ''), coalesce(to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), ''), "
+                    f"evidence_at IS NOT NULL, coalesce(evidence_hash, ''), released_at IS NOT NULL FROM tasks WHERE {self.where} ORDER BY task_no DESC LIMIT 1;")
+        if found:                                      # an earlier round of the same work stays as it was closed
+            self.where = f"{self.place} AND status <> 'superseded' AND task_no = {found[0][0]}"
+        return dict(zip(("no", "status", "session", "since", "ready", "hash", "released"), found[0])) if found else None
+
+    def live(self):
+        row = self.row()
+        if not row or row["status"] != "in_progress":
+            raise Refused(f"{self.title} is " + ("closed" if row and row["status"] == "complete" else "not started"))
+        return row
+
+    def named(self):
+        return [line for line in ct.text_of(self.list).split("\n") if line] if os.path.isfile(self.list) else []
+
+    def belongs(self, path):
+        """A file outside the step's output folder that can be work of the step: of this project, and no record of the run."""
+        own = f"{DEV}/dev-{self.project}/"
+        return path.startswith(own) and "/../" not in path and not path.startswith(f"{own}{self.project}-app2/") \
+            and not re.search(r"-project-library/(pdlf-outputs|planned-work|sessions|temp|step-progress-log\.md)(/|$)|/\.", path)
+
+    def add(self, files):
+        have = [f for f in self.named() if os.path.exists(f)]        # a file that was removed again is no part of the work
+        new = [f for f in dict.fromkeys(files) if f not in have]
+        os.makedirs(os.path.dirname(self.list), exist_ok=True)
+        with open(self.list, "w", encoding="utf-8", newline="\n") as f:
+            f.write("".join(p + "\n" for p in have + new))
+
+    def files(self):
+        """The whole work: what stands in the step's output folder, and the files named or written outside it."""
+        found = []
+        for step in self.steps:
+            folder = ct.folder_of(step)[0]
+            home = f"{self.library}/pdlf-outputs/{folder}"
+            start = f"{self.project}-{folder}-{self.run}" + (f"-{self.ticket}" if self.ticket else "") + "-"
+            for place, inner, names in os.walk(home):
+                inner[:] = [d for d in inner if not re.match(r"librarian$|qc$|tasks$|round-|\.", d)]
+                found += [os.path.join(place, n) for n in names if not n.startswith(".") and (n.startswith(start) or place != home)]
+        return sorted(set(found)) + [p for p in self.named() if p not in found]
 
 
-step = ct.step_of
+# ---------------------------------------------------------------- who runs the command
 
-
-def caller(command, path):
-    """(who runs this command, which agent, since when) from the record. Who is 'session' or 'session/agent'."""
+def caller(command, work):
+    """(who runs this command, its kind, since when) from the record. Who is 'session' or 'session/agent'."""
     session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     if not re.fullmatch(r"[\w-]+", session):
         raise ct.CannotRun("this command runs only inside a Claude Code session")
-    wanted, now = re.compile(rf"pdlf-task\.py\s+{command}\s+\S*{re.escape(os.path.basename(path))}"), datetime.datetime.now(datetime.timezone.utc)
+    wanted, now = re.compile(rf"pdlf-task\.py\s+{command}\s+{re.escape(work.project)}\s+{re.escape(work.run)}\s"), datetime.datetime.now(datetime.timezone.utc)
     for _attempt in range(10):
         hits = []
         for record in glob.glob(f"{ct.RECORDS}/*/{session}.jsonl") + glob.glob(f"{ct.RECORDS}/*/{session}/subagents/**/agent-*.jsonl", recursive=True):
@@ -101,241 +160,251 @@ def caller(command, path):
         time.sleep(1)
     else:
         raise ct.CannotRun("the session's record does not show who runs this command")
-    who = session if "/subagents/" not in record else f"{session}/{os.path.basename(record)[len('agent-'):-len('.jsonl')]}"
-    return who, line_of(who)[0][1], moment
+    if "/subagents/" not in record:
+        return session, "session", moment
+    with open(record[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as f:
+        about = json.load(f)
+    kind = str(about.get("agentType") or "unknown")
+    return f"{session}/{os.path.basename(record)[len('agent-'):-len('.jsonl')]}", "agent of an agent" if about.get("parentAgentId") else kind, moment
 
 
-def line_of(who):
-    """[(who, which agent)] from this agent up to the session itself, by Claude Code's record of who started whom.
-    The session is the agent its workspace's settings name; without one it is 'main'."""
-    session, _slash, agent = who.partition("/")
-    line = []
-    while agent:
-        found = glob.glob(f"{ct.RECORDS}/*/{session}/subagents/**/agent-{agent}.meta.json", recursive=True)
-        if len(found) != 1 or any(w == f"{session}/{agent}" for w, _k in line):
-            raise ct.CannotRun(f"the record does not show who started agent {agent}")
-        with open(found[0], encoding="utf-8") as f:
-            data = json.load(f)
-        line.append((f"{session}/{agent}", data.get("agentType") or "unknown"))
-        agent = data.get("parentAgentId")
-    kind = "main"
-    for record in glob.glob(f"{ct.RECORDS}/*/{session}.jsonl"):
-        with open(record, encoding="utf-8", errors="replace") as f:
-            for text in f:
-                if '"agent-setting"' in text:
-                    entry = json.loads(text)
-                    if entry.get("type") == "agent-setting":
-                        kind = entry.get("agentSetting") or "main"
-    return line + [(session, kind)]
+def session_only(command, work):
+    who, kind, moment = caller(command, work)
+    if kind != "session":
+        raise Refused(f"the session that does the step runs this itself; the caller is {kind}")
+    return who, moment
 
 
-def only(agent, command, path):
-    """Who runs this command, when it is the agent whose duty it is."""
-    who, kind, _moment = caller(command, path)
-    if kind != agent:
-        raise Refused(f"only {AGENTS[agent]} records this; the caller is {AGENTS.get(kind, kind)}")
+def qc_only(command, work, row):
+    """A QC started by the session that did the work. It is never that session itself, nor an agent of another agent."""
+    who, kind, _moment = caller(command, work)
+    if kind != "qc" or who.split("/")[0] != row["session"]:
+        raise Refused(f"only a QC started by the session that did the step runs this; the caller is {kind}")
     return who
 
 
-def qc_only(command, path, task):
-    """The QC, called by the Controller or the Orchestrator. One that the work itself called cannot judge that work."""
-    who = only("qc", command, path)
-    callers = line_of(who)[1:]
-    if who == task["session"] or any(w == task["session"] or kind not in ("controller", "orchestrator") for w, kind in callers):
-        raise Refused("the QC is called by the Orchestrator or the Controller, never by the agent that did the work or by another")
-    return who
+# ---------------------------------------------------------------- the commands
 
-
-def row(sheet):
-    found = sql(f"SELECT id, status, coalesce(sheet_hash, ''), coalesce(session, ''), coalesce(to_char(started_at AT TIME ZONE 'UTC', "
-                f"'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), '') FROM tasks WHERE {where(sheet)};")
-    if not found:
-        raise Refused("this task is not in the step's task map")
-    return dict(zip(("id", "status", "hash", "session", "since"), found[0]))
-
-
-def live(path):
-    """The sheet and its row, only when the sheet is the one recorded and the task is under way."""
-    sheet = ct.read_sheet(path)
-    task = row(sheet)
-    if task["hash"] != ct.content(path):
-        raise Refused("the job sheet or its files are not the ones that were recorded")
-    if task["status"] != "in_progress":
-        raise Refused(f"the task is {task['status']}, not under way")
-    return sheet, task
-
-
-def do_map(path):
-    only("controller", "map", path)
-    data = ct.read_yaml(path, "the map")
-    wrong = ct.check_map(data)
-    if wrong:
-        raise Refused("the map is not complete:\n   " + "\n   ".join(wrong))
-    tasks = data["tasks"]
-    have = {int(n): (status, "|".join(title)) for n, status, *title in
-            sql(f"SELECT task_no, status, title FROM tasks WHERE {where(data, False)};")}
-    if set(have) - {t["task"] for t in tasks}:
-        raise Refused(f"the map leaves out tasks already recorded: {sorted(set(have) - {t['task'] for t in tasks})}")
-    new = [t for t in tasks if t["task"] not in have]
-    renamed = [t for t in tasks if t["task"] in have and have[t["task"]][1] != str(t["title"])]
-    closed = sorted(t["task"] for t in renamed if have[t["task"]][0] == "complete")
-    if closed:
-        raise Refused(f"the map changes the title of closed tasks: {closed}")
-    if new or renamed:
-        sql("BEGIN; " + " ".join([f"INSERT INTO tasks (project_slug, run, step_number, ticket, task_no, title) VALUES ({q(data['project'])}, "
-            f"{q(data['run'])}, {q(step(data))}, {q(data.get('ticket') or '')}, {t['task']}, {q(t['title'])});" for t in new]
-            + [f"UPDATE tasks SET title = {q(t['title'])} WHERE {where({**data, 'task': t['task']})};" for t in renamed]) + " COMMIT;")
-    print(f"RECORDED: the map holds {len(tasks)} task(s), {len(new)} of them new, {len(renamed)} with a new title")
-
-
-def do_sheet(path):
-    only("orchestrator", "sheet", path)
-    sheet = ct.read_sheet(path)
-    wrong = ct.check_sheet(sheet)
-    if wrong:
-        raise Refused("the job sheet is not complete:\n   " + "\n   ".join(wrong))
-    row(sheet)
-    sql(f"UPDATE tasks SET sheet = {q(os.path.abspath(path))}, sheet_hash = {q(ct.content(path))} WHERE {where(sheet)};")
-    print(f"RECORDED: the job sheet of Step {step(sheet)}, task {sheet['task']}")
-
-
-def do_start(path):
-    sheet = ct.read_sheet(path)
-    task = row(sheet)
-    if not task["hash"]:
-        raise Refused("the task has no recorded job sheet and cannot start")
-    if task["hash"] != ct.content(path):
-        raise Refused("the job sheet or its files are not the ones that were recorded")
-    who, kind, moment = caller("start", path)          # the record's own clock: what is sent together with the start counts
-    if "/" not in who or kind in AGENTS:
-        raise Refused(f"a task is started by the subagent that does it; the caller is {AGENTS.get(kind, 'the session itself')}")
-    if task["status"] == "in_progress" and task["session"] == who:
-        print("the task is already under way in this session")
+def do_start(work, files):
+    who, moment = session_only("start", work)
+    files = [os.path.normpath(ct.disk(f)) for f in files]
+    foreign = [f for f in files if not work.belongs(f)]
+    if foreign:
+        raise Refused("only a document or code of this project, outside the step's output folder, is named here:\n   " + "\n   ".join(foreign))
+    if not os.path.isdir(work.library):
+        raise Refused(f"there is no such project library: {work.library}")
+    row = work.row()
+    if row and row["status"] == "complete":            # closed by the QC, and David said no at the gate or the review: a new round
+        if sql(f"SELECT status FROM steps WHERE {work.place};") != [["in_progress"]]:
+            raise Refused(f"{work.title} is closed. A step is opened again through its row in the ledger")
+        row = None
+    if row and row["status"] == "in_progress" and row["session"] == who:
+        work.add(files)
+        print(f"UNDER WAY: {work.title}, in this session; {len(work.named())} file(s) outside the step's folder")
         return
-    sql(f"UPDATE tasks SET status = 'in_progress', session = {q(who)}, started_at = {q(moment)}, evidence_at = NULL, qc_at = NULL "
-        f"WHERE {where(sheet)};")
-    print(f"STARTED: Step {step(sheet)}, task {sheet['task']}, in session {who}")
+    if row and row["session"]:                        # an earlier session began it: what that session wrote stays part of the work
+        try:
+            files = [f for f in ct.Record(row["session"], row["since"]).written() if work.belongs(f)] + files
+        except ct.CannotRun:
+            pass                                      # its record is gone; its list of files is still there
+    work.add(files)
+    made = ""
+    if not row:
+        number = int(sql(f"SELECT coalesce(max(task_no), 0) + 1 FROM tasks WHERE {work.place};")[0][0])
+        made = (f"INSERT INTO tasks (project_slug, run, step_number, ticket, task_no, title) VALUES ({q(work.project)}, {q(work.run)}, "
+                f"{q(work.step)}, {q(work.ticket)}, {number}, {q(work.ticket or name_of(work.step) or work.title)});")
+        work.where = f"{work.place} AND task_no = {number}"
+    sql(f"BEGIN; {made} UPDATE tasks SET sheet = {q(work.list)}, sheet_hash = {q(moment)} WHERE {work.where}; "
+        f"UPDATE tasks SET status = 'in_progress', session = {q(who)}, started_at = {q(moment)}, evidence_at = NULL, qc_at = NULL WHERE {work.where}; COMMIT;")
+    print(f"STARTED: {work.title}, in session {who}. The Librarian's folder: {work.home}/librarian")
 
 
-def evidence(sheet, task):
-    wrong, looks = ct.check_task(sheet, task["session"], task["since"])
-    held = f"/mnt/c/dev/dev-{sheet['project']}/{sheet['project']}-project-library/planned-work"
+def evidence(work, row):
+    """What is missing before the QC looks, or before the lock."""
+    record = ct.Record(row["session"], row["since"])
+    work.add([f for f in record.written() if work.belongs(f) and os.path.exists(f)])
+    files = work.files()
+    wrong = ct.check_work(files) + ct.check_claims(work.project, files, record.seen())
+    done = sql(f"SELECT step_number FROM steps WHERE project_slug = {q(work.project)} AND run = {q(work.run)} AND ticket = {q(work.ticket)} AND status = 'complete';") if work.ticket else []
+    for step in [s for s in work.steps if [s] in done] if work.ticket else [] if work.step in GATE_STEPS else [work.step]:
+        folder = ct.folder_of(step)[0]
+        receipt = f"{work.library}/pdlf-outputs/{folder}/{work.name.replace(work.folder, folder, 1)}-receipt.md"
+        if receipt not in files:
+            wrong.append(f"the step has no receipt: {receipt}")
+    extract = ct.load("extract")
+    for path in record.opened():
+        if re.search(r"/librarian/[^/]+-extract\.md$", path) and os.path.isfile(path):
+            try:
+                changed = [p["name"] for p in extract.read(path)[1] if not extract.standing(p)[0] and extract.disk(p["name"].partition(" > ")[0]) not in files]
+            except (extract.Refused, SystemExit):
+                changed = ["the file itself was changed"]
+            wrong += [f"the source has changed since the Librarian copied it, so the Librarian makes this file again: {path}: {name}" for name in changed]
+    held = f"{work.library}/planned-work"
     planned = "\n".join(ct.text_of(p) for p in glob.glob(held + "/*.md") if not p.endswith("/devlog.md"))
     for finding, label in sql("SELECT t.finding_id, t.triage_label FROM triage_findings t JOIN steps s ON s.id = t.step_id WHERE "
-                              f"s.project_slug = {q(sheet['project'])} AND s.run = {q(sheet['run'])} AND s.ticket = {q(sheet.get('ticket') or '')} "
-                              + ("" if sheet.get("ticket") else f"AND s.step_number = {q(step(sheet))} ")
+                              f"s.project_slug = {q(work.project)} AND s.run = {q(work.run)} AND s.ticket = {q(work.ticket)} "
+                              + ("" if work.ticket else f"AND s.step_number = {q(work.step)} ")
                               + "AND t.resolved_at IS NULL AND t.triage_label NOT IN ('wontfix', 'clear');"):
         if label != "ready-for-human" or finding not in planned:
             wrong.append(f"a finding is open: {finding}")
-    return wrong, looks
+    return wrong, files
 
 
-def do_check(path):
-    sheet, task = live(path)
-    wrong, _looks = evidence(sheet, task)
+def ready(work, row):
+    wrong, files = evidence(work, row)
     if wrong:
-        sql(f"UPDATE tasks SET evidence_at = NULL WHERE {where(sheet)};")
+        sql(f"UPDATE tasks SET evidence_at = NULL WHERE {work.where} AND status = 'in_progress';")
         raise Refused(f"{len(wrong)} reason(s):\n   " + "\n   ".join(wrong))
-    sql(f"UPDATE tasks SET evidence_at = now(), evidence_hash = {q(ct.fingerprint(sheet))} WHERE {where(sheet)};")
-    print("PASSED: the evidence check")
+    sql(f"UPDATE tasks SET evidence_at = now(), evidence_hash = {q(ct.fingerprint(files))} WHERE {work.where} AND status = 'in_progress';")
+    return files
 
 
-def do_pass(path, verdict_path):
-    sheet, task = live(path)
-    who = qc_only("pass", path, task)
-    checked = sql(f"SELECT coalesce(evidence_hash, '') FROM tasks WHERE {where(sheet)} AND evidence_at IS NOT NULL;")
-    if not checked or checked[0][0] != ct.fingerprint(sheet):
-        raise Refused("the evidence check has not passed on this content; it comes before the pass")
-    verdict = ct.read_yaml(verdict_path, "the verdict")
-    wrong = ct.check_verdict(verdict, ct.check_work(sheet)[1])
-    if verdict.get("findings") or wrong:
-        sql(f"UPDATE tasks SET qc_at = NULL WHERE {where(sheet)};")
+def do_finish(work):
+    row = work.live()
+    who, _moment = session_only("finish", work)
+    if who != row["session"]:
+        raise Refused("another session began this step; begin with start, and the step goes on in this one")
+    if row["released"] == "t":
+        sql(f"UPDATE tasks SET status = 'complete' WHERE {work.where} AND status = 'in_progress';")
+        print(f"CLOSED: {work.title}, released by David")
+        return
+    if len(earlier(work, row)) >= LOOKS:
+        raise Refused(TWICE)
+    files = ready(work, row)
+    print(f"READY: {work.title}, {len(files)} file(s). Now start the QC with the message: INSPECTION {' '.join(work.asked)}")
+
+
+TWICE = ("the QC has looked twice and faults are left. The step stops here: tell David in plain words what is still wrong and what you advise. "
+         "After his answer the step goes on in a new session")
+
+
+def earlier(work, row):
+    """[(who, verdict)] of the looks that found faults, since the step was started in this session."""
+    lines = ct.text_of(work.looks).split("\n") if os.path.isfile(work.looks) else []
+    return [tuple(line.split("\t")[1:3]) for line in lines if line.startswith(row["since"] + "\t")]
+
+
+def left_to_read(work, files, who, looks):
+    """[(file, lines)] that no QC of this work was shown yet."""
+    seen = "\n".join(ct.Record(one).seen() for one in dict.fromkeys([who] + [w for w, _v in looks]))
+    return [(path, ct.ranges(lines)) for path in ct.to_read(files) for lines in [ct.unseen(ct.text_of(path), seen)] if lines]
+
+
+def inspected(command, work):
+    row = work.live()
+    who, looks, files = qc_only(command, work, row), earlier(work, row), work.files()
+    if len(looks) >= LOOKS:
+        raise Refused(TWICE)
+    if row["ready"] != "t" or row["hash"] != ct.fingerprint(files):
+        raise Refused("CHANGED: the work is not as it was when the session said it was finished. The session runs finish again")
+    return row, who, looks, files
+
+
+def do_inspect(work):
+    row, who, looks, files = inspected("inspect", work)
+    print(f"{work.title}, look {len(looks) + 1} of {LOOKS}")
+    print(f"WRITE    {work.home}/qc/{work.name}-verdict-{len(looks) + 1}.yaml")
+    print(f"LIBRARY  {work.home}/librarian")
+    if looks:
+        for n, fault in enumerate(ct.faults_of(verdict_of(looks[-1][1])), 1):
+            print(f"FAULT    {n}. {fault.get('place')}: {fault.get('correction')} [{fault.get('rule') or fault.get('test')}]")
+    else:
+        for step, test in ct.tests_of(work.steps):
+            print(f"TEST     {test}   ({ct.folder_of(step)[1]})")
+    for path, lines in left_to_read(work, files, who, looks):
+        print(f"READ     {path}: " + (f"lines {lines}" if looks else f"{len(ct.text_of(path)):,} characters"))
+
+
+def verdict_of(path):
+    import yaml
+    try:
+        data = yaml.safe_load(ct.text_of(path))
+    except yaml.YAMLError as problem:
+        raise Refused(f"the verdict is not valid YAML: {problem}")
+    if not isinstance(data, dict):
+        raise Refused("the verdict is empty")
+    return data
+
+
+def do_verdict(work, path):
+    row, who, looks, files = inspected("verdict", work)
+    path = os.path.normpath(ct.disk(path))
+    if path != f"{work.home}/qc/{work.name}-verdict-{len(looks) + 1}.yaml":
+        raise Refused(f"the verdict of this look is {work.home}/qc/{work.name}-verdict-{len(looks) + 1}.yaml")
+    verdict = verdict_of(path)
+    before = ct.faults_of(verdict_of(looks[-1][1])) if looks else []
+    wrong = ct.check_verdict(verdict, ct.tests_of(work.steps), before)
+    wrong += [f"not read by the QC: {p}: lines {lines}" for p, lines in left_to_read(work, files, who, looks)]
     if wrong:
         raise Refused("the verdict is not complete:\n   " + "\n   ".join(wrong))
-    if verdict["findings"]:
-        raise Refused("the verdict holds findings; the work goes back to the agent that did it:\n   "
-                      + "\n   ".join(f"{f['place']}: {f['correction']} [{f['rule']}]" for f in verdict["findings"]))
-    # What an earlier QC of this task was shown is not read again: the first reads all, a later one what was changed since.
-    seen = "\n".join(ct.Record(one).seen() for one in dict.fromkeys([who] + ct.qcs_of(who, path)))
-    for text in ct.inspection(sheet, ct.Record(task["session"], task["since"])):
-        lines = ct.unseen(ct.text_of(text), seen)
-        if lines:
-            raise Refused(f"the QC did not open this whole: {text} (lines {ct.ranges(lines)})")
-    sql(f"UPDATE tasks SET qc_at = now(), qc_by = {q(who)}, qc_hash = {q(ct.fingerprint(sheet))} WHERE {where(sheet)};")
-    print(f"PASSED: the work, by the QC {who}")
-
-
-def do_close(path):
-    sheet, task = live(path)
-    qc_only("close", path, task)
-    released = sql(f"SELECT 1 FROM tasks WHERE {where(sheet)} AND released_at IS NOT NULL;")
-    if not released:
-        wrong, _looks = evidence(sheet, task)
-        if wrong:
-            raise Refused(f"{len(wrong)} reason(s):\n   " + "\n   ".join(wrong))
-        sql(f"UPDATE tasks SET evidence_at = now(), evidence_hash = {q(ct.fingerprint(sheet))} WHERE {where(sheet)};")
-    sql(f"UPDATE tasks SET status = 'complete' WHERE {where(sheet)};")
-    print(f"CLOSED: Step {step(sheet)}, task {sheet['task']}" + (", released by David" if released else ""))
+    faults = ct.faults_of(verdict)
+    if faults:
+        with open(work.looks, "a", encoding="utf-8", newline="\n") as f:
+            f.write(f"{row['since']}\t{who}\t{path}\n")
+        sql(f"UPDATE tasks SET evidence_at = NULL, qc_at = NULL WHERE {work.where} AND status = 'in_progress';")
+        print(f"RECORDED: {len(faults)} fault(s). {work.title} stays open." + (" " + TWICE[0].upper() + TWICE[1:] + "." if len(looks) + 1 >= LOOKS else ""))
+        return
+    files = ready(work, row)
+    sql(f"BEGIN; UPDATE tasks SET qc_at = now(), qc_by = {q(who)}, qc_hash = {q(ct.fingerprint(files))} WHERE {work.where} AND status = 'in_progress'; "
+        f"UPDATE tasks SET status = 'complete' WHERE {work.where} AND status = 'in_progress'; COMMIT;")
+    print(f"LOCKED: {work.title}, by the QC {who}")
 
 
 def do_show(project, run, number=None):
-    data = {"project": project, "run": run, "step": number or "0"}
-    for line in sql("SELECT step_number, ticket, task_no, title, status, CASE WHEN sheet_hash IS NULL THEN 'no job sheet' ELSE 'job sheet' END, "
-                    "'evidence ' || (evidence_at IS NOT NULL), 'QC ' || (qc_at IS NOT NULL), coalesce('released: ' || release_reason, ''), "
-                    "coalesce('session ' || session || ' since ' || to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), '') "
-                    f"FROM tasks WHERE project_slug = {q(project)} AND run = {q(run)} AND status <> 'superseded'"
-                    + (f" AND step_number = {q(step(data))}" if number else "") + " ORDER BY step_number, ticket, task_no;"):
-        print(" | ".join(c for c in line if c))
+    if not all(re.fullmatch(r"[A-Za-z0-9-]+", w) for w in (project, run, number or "0")):
+        raise Refused("a project, a run and a step are written with letters, digits and hyphens only")
+    for number_, ticket, title, status, ready_, released, session, since in sql(
+            "SELECT step_number, ticket, title, status, evidence_at IS NOT NULL, coalesce(release_reason, ''), coalesce(session, ''), "
+            "coalesce(to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), '') "
+            f"FROM tasks WHERE project_slug = {q(project)} AND run = {q(run)} AND status <> 'superseded'"
+            + (f" AND step_number = {q('39' if number.upper() in ct.TICKET_STEPS else number.upper().zfill(2))}" if number else "") + " ORDER BY step_number, ticket, task_no;"):
+        print(" | ".join(c for c in (title, standing(status, ready_), released and f"released: {released}", session and f"session {session} since {since} UTC") if c))
 
 
-def standing(status, hashed, evidence, passed):
-    """Where a task stands, in David's words."""
-    if status == "complete":
-        return "✅ Done"
-    if status == "pending":
-        return "⬜ Next: its job sheet is ready" if hashed == "t" else "⬜ To do"
-    if passed == "t":
-        return "🔄 Checked, being closed"
-    return "🔄 Finished, being checked" if evidence == "t" else "🔄 Being done"
+def name_of(step):
+    steps = "/mnt/c/pdlf/pdlf-library/pdlf-explainer-docs/pdlf-step-list.md"
+    named = re.search(rf"(?m)^\| {re.escape(step.lstrip('0'))} \| ([^|]+) \|", ct.text_of(steps)) if os.path.isfile(steps) else None
+    return named[1].strip() if named else ""
+
+
+def standing(status, ready_):
+    """Where a piece of work stands, in David's words."""
+    return "✅ Done" if status == "complete" else "⬜ To do" if status == "pending" else "🔄 Finished, being checked" if ready_ == "t" else "🔄 Being done"
 
 
 def do_progress(project):
-    """Writes the tasks of the step the project last moved in. Returns the file, or nothing where there is none to write."""
-    test = os.environ.get("MB_LEDGER_TEST")
-    home = os.environ.get("MB_PROGRESS_HOME") if test else None
-    if not re.fullmatch(r"[a-z0-9-]+", project) or (test and not home):
+    """Writes the step the project last moved in. Returns the file, or nothing where there is none to write."""
+    library = f"{DEV}/dev-{project}/{project}-project-library"
+    if not re.fullmatch(r"[a-z0-9-]+", project) or (os.environ.get("MB_LEDGER_TEST") and not os.environ.get("MB_DEV")):
         return None                                                     # a test never writes in a real project
-    library = home or f"/mnt/c/dev/dev-{project}/{project}-project-library"
     latest = sql(f"SELECT run, step_number FROM tasks WHERE project_slug = {q(project)} AND status <> 'superseded' "
                  "ORDER BY greatest(created_at, started_at, completed_at) DESC, id DESC LIMIT 1;")
     if not latest or not os.path.isdir(library):
         return None
     run, number = latest[0]
-    found = sql("SELECT ticket, task_no, status, sheet_hash IS NOT NULL, evidence_at IS NOT NULL, qc_at IS NOT NULL, "
-                "coalesce(to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+00:00\"'), ''), title FROM tasks "
+    found = sql("SELECT ticket, title, status, evidence_at IS NOT NULL, coalesce(to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+00:00\"'), '') FROM tasks "
                 f"WHERE project_slug = {q(project)} AND run = {q(run)} AND step_number = {q(number)} AND status <> 'superseded' ORDER BY ticket, task_no;")
     day = lambda moment: f"{moment.day} {moment:%B %Y, %H:%M}"
     lines, tickets = [], number == "39"
-    for ticket, task, status, hashed, evidence_, passed, ended, *title in found:
+    for ticket, title, status, ready_, ended in found:
         when = day(datetime.datetime.fromisoformat(ended).astimezone()) if ended and status == "complete" else ""
-        lines.append((ticket if tickets else task, "/".join(title), standing(status, hashed, evidence_, passed), when))
-    if tickets:                                                         # the tickets that have no task yet
-        have = {int(t) for t, *_rest in lines if t.isdigit()}
+        lines.append((ticket or number, title, standing(status, ready_), when))
+    if tickets:                                                         # the tickets that are not begun yet
+        have = {int(re.match(r"\d+", t)[0]) for t, *_rest in lines if re.match(r"\d+", t)}
         for path in glob.glob(f"{library}/pdlf-tickets/{run}/[0-9]*-f-*.md"):
             n, name = os.path.basename(path)[:-3].split("-", 1)
             if n.isdigit() and int(n) not in have:
                 lines.append((n, name, "⬜ To do", ""))
-        lines.sort(key=lambda line: int(line[0]) if line[0].isdigit() else 0)
-    steps = "/mnt/c/pdlf/pdlf-library/pdlf-explainer-docs/pdlf-step-list.md"
-    named = re.search(rf"(?m)^\| {re.escape(number)} \| ([^|]+) \|", ct.text_of(steps)) if os.path.isfile(steps) else None
-    done, word = sum("Done" in line[2] for line in lines), "tickets" if tickets else "tasks"
-    body = [f"# Step {number}" + (f": {named[1].strip()}" if named else ""), "",
-            f"**Where we are:** {done} of {len(lines)} {word} done.  ", "**Progress:** " + "🟩" * round(10 * done / len(lines)) + "⬜" * (10 - round(10 * done / len(lines))) + "  ",
-            f"**Updated:** {day(datetime.datetime.now())}", "",
-            f"| No. | {'Ticket' if tickets else 'Task'} | Status | Finished |", "|---|---|---|---|"]
+        lines.sort(key=lambda line: int(re.match(r"\d*", line[0])[0] or 0))
+    done = sum("Done" in line[2] for line in lines)
+    body = [f"# Step {number}" + (f": {name_of(number)}" if name_of(number) else ""), ""]
+    if tickets:
+        body += [f"**Where we are:** {done} of {len(lines)} tickets done.  ",
+                 "**Progress:** " + "🟩" * round(10 * done / len(lines)) + "⬜" * (10 - round(10 * done / len(lines))) + "  "]
+    body += [f"**Updated:** {day(datetime.datetime.now())}", "", f"| {'Ticket' if tickets else 'Step'} | Name | Status | Finished |", "|---|---|---|---|"]
     body += [f"| {n} | {title.replace('|', '/')} | {status} | {when} |" for n, title, status, when in lines]
     body += ["", "This list shows only the step under way, and it is made anew when the next step begins. "
-             "It is made from the PDLF ledger each time a task moves, so it is never edited by hand. "
+             "It is made from the PDLF ledger each time the step moves, so it is never edited by hand. "
              "Every step of the project is in `planned-work\\devlog.md`."]
     body += ["", "## Links", "", "- **Topics:** PDLF"]
     path = f"{library}/step-progress-log.md"
@@ -349,27 +418,39 @@ def do_progress(project):
     return path
 
 
-def refresh(path):
+def refresh(project):
     """The log is a view: whatever goes wrong with it never changes the result of a command."""
     try:
-        do_progress(str(yaml.safe_load(ct.text_of(path))["project"]))
+        do_progress(project)
     except Exception as problem:
         print(f"the step progress log was not written: {problem}")
 
 
+def work_of(given):
+    """(the piece of work, what follows it on the command line)."""
+    if len(given) < 3:
+        raise Refused("name the project, the run and the step")
+    ticket = given[3] if len(given) > 3 and re.fullmatch(r"\d[A-Za-z0-9-]*", given[3]) else ""
+    return Work(*given[:3], ticket), given[4 if ticket else 3:]
+
+
 def main():
     given = sys.argv[1:]
-    commands = {"map": (do_map, 1), "sheet": (do_sheet, 1), "start": (do_start, 1), "check": (do_check, 1), "pass": (do_pass, 2), "close": (do_close, 1)}
+    commands = {"start": None, "finish": 0, "inspect": 0, "verdict": 1}
     try:
         if given and given[0] == "show" and len(given) in (3, 4):
             do_show(*given[1:])
         elif given and given[0] == "progress" and len(given) == 2:
-            print(do_progress(given[1]) or "no tasks, so there is no step progress log to write")
-        elif given and given[0] in commands and len(given) == commands[given[0]][1] + 1:
+            print(do_progress(given[1]) or "no step was started, so there is no step progress log to write")
+        elif given and given[0] in commands:
+            work, rest = work_of(given[1:])
+            if commands[given[0]] is not None and len(rest) != commands[given[0]]:
+                raise Refused(f"{given[0]} takes PROJECT RUN STEP [TICKET]" + (" VERDICT" if given[0] == "verdict" else ""))
             try:
-                commands[given[0]][0](*given[1:])
+                {"start": lambda: do_start(work, rest), "finish": lambda: do_finish(work), "inspect": lambda: do_inspect(work),
+                 "verdict": lambda: do_verdict(work, rest[0])}[given[0]]()
             finally:
-                refresh(given[1])
+                refresh(work.project)
         else:
             print(__doc__)
             sys.exit(2)

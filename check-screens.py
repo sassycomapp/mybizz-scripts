@@ -198,6 +198,10 @@ class Check:
                 self.fault("a text style the component does not have", where, f"{name}: {kind} has no {style[1]}")
             if kind == "TextBox" and SECRET.search(name + " " + tip) and "hide_text" not in " ".join(e):
                 self.fault("a secret shows on the screen", where, name)
+        for e in [] if page else elements:                    # "`Link` in a `RepeatingPanel`": the panel is an element too
+            for holder in re.findall(r"\bin an? `(?:[\w.]+\.)?(\w+)`", e[1]):
+                if holder not in kinds.values():
+                    self.look("a container has no row of its own", where, f"{bare(e[0])} stands in a {holder}")
         if len(filled) > 1:
             self.look("more than one filled button", where, ", ".join(filled))
         return kinds
