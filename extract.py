@@ -9,6 +9,10 @@
 Extracts are saved in the project library, pdlf-outputs/{step}/librarian/, and their names end with -extract.md. saved looks
 in every step. It compares each passage with its source and says which still stand and where; one that does not is never used.
 
+Each file is small and holds one subject, so that an agent opens only what its piece of work needs: make refuses a file of
+more than 30,000 characters. The files of a task are task-NN-extract.md, which holds what governs the whole task and
+accounts for its reading list, and task-NN-SUBJECT-extract.md beside it, made first.
+
 LIST is a YAML file. The Librarian names the passages; this program copies them, so no rule passes through an agent's words:
   request: ...                          the work and its output, or the question
   task: 35 mb-1-fda app1 --ticket 05    for a task of a PDLF step, where it is required; --ticket NUMBER again for each further
@@ -37,6 +41,7 @@ NOTES = (("conflicts", "Conflicts"), ("outdated", "Out of date"), ("left_out", "
 
 
 TASK_FILE = re.compile(r"task-\d+-extract\.md$")          # the file name of a task's extract; a question's extract has another
+ONE_FILE = 30_000                                          # characters: about 8,000 tokens, which one opening gives whole
 
 
 class Refused(Exception):
@@ -260,6 +265,17 @@ def read(path):
     return requests, passages, notes
 
 
+def subjects(extract):
+    """(passages, notes) of the files by subject that stand beside a task's extract."""
+    passages, notes = [], {key: [] for key, _t in NOTES}
+    if TASK_FILE.search(extract):
+        for path in sorted(glob.glob(glob.escape(extract[:-len("extract.md")]) + "*-extract.md")):
+            _requests, held, told = read(path)
+            passages += held
+            notes = {key: notes[key] + told[key] for key in notes}
+    return passages, notes
+
+
 def make(args):
     try:
         with open(args.list, encoding="utf-8") as f:
@@ -287,7 +303,8 @@ def make(args):
         task = data.get("task") or next((q[6:] for q in requests if q.startswith("Task: ")), None)
         if task:
             requests = list(dict.fromkeys([f"Task: {one_line(task, 'task')}"] + requests))
-            notes["unquoted"] = unquoted(task, before + passages, notes)
+            beside, told = subjects(args.extract)
+            notes["unquoted"] = unquoted(task, before + passages + beside, {key: notes[key] + told[key] for key in ("left_out", "outdated")})
         elif TASK_FILE.search(args.extract):
             raise Refused("'task' is missing: STEP PROJECT RUN, with --ticket NUMBER for a ticket. A task's extract accounts for its reading list")
     except Refused as fault:
@@ -309,6 +326,10 @@ def make(args):
     if os.path.isfile(args.extract):                                                  # one made again keeps its identity
         with open(args.extract, encoding="utf-8") as f:
             front = FRONT.match(f.read())
+    if len(text) > ONE_FILE:
+        print(f"REFUSED  the file would hold {len(text):,} characters, more than {ONE_FILE:,}: put each subject in a file of its own, "
+              "or quote fewer lines\nNothing was written.")
+        return 1
     with open(args.extract, "w", encoding="utf-8", newline="\n") as f:
         f.write((front[0] if front else "") + text)
     print(f"WRITTEN  {args.extract}: {len(joined)} passages, {sum(len(p['text']) for p in joined.values())} characters of source text")
@@ -393,16 +414,21 @@ def saved(args):
         score = max((len(a & subject) / len(a) for a in asked if a), default=0)
         if score >= 0.5:
             found.append((score, path, requests, passages, notes))
-    for _score, path, requests, passages, notes in sorted(found, key=lambda f: -f[0])[:5]:
-        print(f"\n{path}\n  Asked: {'; '.join(requests)}")
-        for p in passages:
+    shown = set()                                                        # a passage that two files hold is named once
+    for _score, path, requests, passages, notes in sorted(found, key=lambda f: -f[0])[:8]:
+        fresh = [p for p in passages if (p["name"], p["text"]) not in shown]
+        if passages and not fresh:
+            continue
+        shown.update((p["name"], p["text"]) for p in fresh)
+        print(f"\n{path} ({os.path.getsize(path):,} characters)\n  Asked: {'; '.join(requests)}")
+        for p in fresh:
             stands, place = standing(p)
             print(f"  {'STANDS ' if stands else 'CHANGED'}  {p['name']}: {place}. {p['why']}")
         for row in notes["no_source"]:
             print(f"  SEARCH AGAIN  no source was found for: {row[2:]}")
     if not found:
         print("No saved extract on these words.")
-    print("\nA saved extract does not know a document written after it. Search the catalogue as well.")
+    print("\nA saved extract does not know a document written after it: search the catalogue by name as well.")
     return 0
 
 

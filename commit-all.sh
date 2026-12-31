@@ -3,7 +3,7 @@
 # Before committing it also: copies each changed MyBizz skill and each of PDLF's own skills into its installed copy, which
 # OpenCode reads directly and Claude Code reads through its link in ~/.claude/skills; rebuilds gstack's
 # OpenCode skills when gstack's sources changed (Claude Code reads gstack's own checkout); and refreshes the
-# graph of each app repository committed since its last graph.
+# graph of each app repository committed since its last graph; and brings the two maps up to date.
 #   bash commit-all.sh "your message"   does everything
 #   bash commit-all.sh --status         only shows what would be committed; changes nothing
 export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"   # a bare shell ("wsl.exe bash ...") does not know these folders
@@ -79,6 +79,10 @@ for app in /mnt/c/dev/dev-*/*-app[0-9]; do
   if [ "$last" -gt "$graph" ]; then
     if (cd "$app" && graphify update "$app" >/dev/null 2>&1); then touch "$app/graphify-out"; echo "   graph refreshed: $(basename "$app")"; else echo "   WARNING: graph refresh failed: $(basename "$app")"; fi
   fi
+done
+# Maps: the folder map and the system map follow the real files.
+for map in build-docmap build-sysmap; do
+  python3 "/mnt/c/mybizz/scripts/$map.py" --write >/dev/null 2>&1 || { echo "   WARNING: $map failed"; FAILED=$((FAILED + 1)); }
 done
 echo "   done"
 

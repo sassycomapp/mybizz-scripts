@@ -17,7 +17,7 @@ def moment(text):
 
 def read(path):
     first = last = None
-    replies, brought, action, model = set(), 0, "", ""
+    replies, brought, action, model = set(), {}, "", ""
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             try:
@@ -33,14 +33,15 @@ def read(path):
             for block in message.get("content") if isinstance(message.get("content"), list) else []:
                 if block.get("type") == "tool_result":
                     said = block.get("content")
-                    brought += len(said) if isinstance(said, str) else sum(len(b.get("text", "")) for b in said or [] if isinstance(b, dict))
+                    # the record holds the results of actions sent together twice; each counts once
+                    brought[block.get("tool_use_id")] = len(said) if isinstance(said, str) else sum(len(b.get("text", "")) for b in said or [] if isinstance(b, dict))
                 elif block.get("type") == "tool_use":
                     given = block.get("input") or {}
                     action = block.get("name", "") + ": " + " ".join(str(given.get(k)) for k in (
                         "description", "file_path", "command", "skill", "to") if given.get(k))[:90].replace("\n", " ")
                 elif block.get("type") == "text" and entry.get("type") == "assistant" and block.get("text", "").strip():
                     action = "said: " + block["text"].strip()[:90].replace("\n", " ")
-    return first, last, len(replies), brought, action, model
+    return first, last, len(replies), sum(brought.values()), action, model
 
 
 def main():

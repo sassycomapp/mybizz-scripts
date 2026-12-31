@@ -11,11 +11,19 @@ Its answer to Claude Code:
   Cupcake allows   -> nothing, so that Claude Code's own permission rules and cards still apply
   anything else    -> a refusal (exit code 2). Without a clear answer from Cupcake no work goes on
 
+Cupcake compiles all rules anew for every judgement, which takes the processors about two seconds. So only a few
+judgements run at once and the others wait their turn, for as long as Claude Code waits for the gate (its "timeout"
+in settings.json).
+
 cupcake-gate.py --facts   prints the call with its facts and does not call Cupcake
 """
+import collections
+import fcntl
+import fnmatch
 import glob
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -25,7 +33,13 @@ HOME = "/home/dev-p"
 CUPCAKE = HOME + "/.cupcake/bin/cupcake"
 FALLBACK = HOME + "/.config/cupcake/fallback/.cupcake"
 RULES = HOME + "/.config/cupcake/policies/claude/"
-SECONDS = 45          # Claude Code itself waits 60; a busy PC needs more than 20
+SETTINGS = HOME + "/.claude/settings.json"
+LEDGER = "/mnt/c/mybizz/scripts/pdlf-sql.sh"
+SECONDS = 45          # for one judgement, once its turn has come
+AT_ONCE = 3           # judgements that run at the same time
+QUEUE = "/tmp/mybizz-cupcake-gate"    # the turns, and the agents about to start. The sandbox closes it to commands
+AGENTS_PER_TASK = 8   # for one PDLF task; outside a PDLF run, for one session
+TASKS_TOGETHER = 3    # tasks of one step that may run side by side, each with its 8 agents
 AGENTS = ("controller", "orchestrator", "librarian", "qc")
 WORKSPACES = {"projects-cs": "dev-mb-3-cs", "projects-fda": "dev-mb-1-fda", "projects-subs": "dev-mb-2-subs",
               "projects-ecom": "dev-mb-4-ecom", "projects-mgmt": "dev-mb-5-mgmt"}
@@ -34,6 +48,14 @@ SCRIPTERS = {"python", "python3", "node", "perl", "ruby", "bun", "deno"}
 KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "time", "fi", "done", "}"}
 WRAPPERS = {"env", "timeout", "nohup", "nice", "command", "exec", "xargs", "setsid", "stdbuf", "sudo", "doas", "builtin"}
 DATABASE = {"pdlf-sql.sh", "psql", "psql.exe", "sqlite3", "gbrain"}
+CONTAINERS = {"docker", "docker-compose", "podman"}
+UNBOXED = {"pdlf-sql.sh", "pdlf-commit.sh", "pdlf-task.py", "ts_local.sh", "gbrain", "powershell.exe", "pwsh.exe", "cmd.exe", "wsl.exe"}
+# What may be a secret; the rule cup-no-secret-access decides. A search does not go into the folders of SKIPPED
+SECRET_LIKE = re.compile(r"/(\.env[^/]*|\.pgpass|\.netrc|\.git-credentials|\.credentials\.json|id_rsa|id_ed25519|[^/]+\.(pem|key)|\.secrets"
+                         r"|\.mybizz-test-secrets|appdata/roaming/postgresql|\.gbrain/config\.json)$", re.I)
+SKIPPED = {".git", "node_modules", "venv", ".venv", "site-packages", "__pycache__"}
+# For the rule tests only: two secrets files that do not exist. The second one is hidden by the sandbox
+PRETENDED = ("/mnt/c/dev/dev-mb-9-test/.env", "/mnt/c/dev/dev-mb-8-test/.env")
 NOT_OPENED = {"ls", "stat", "test", "[", "[[", "find", "chmod", "chown", "rm", "rmdir", "touch", "mkdir", "echo",
               "printf", "git", "cd", "export", "wc", "du", "df", "file", "basename", "dirname", "realpath", "readlink",
               "which", "type", "kill", "pkill", "pgrep", "sleep", "gh", "ln", "unlink", "truncate", "claude", "gbrain"}
@@ -171,6 +193,33 @@ def split(text, windows=False):
     return parts
 
 
+def braces(word):
+    """The words that {a,b} stands for."""
+    m = re.search(r"\{([^{}]*,[^{}]*)\}", word)
+    return [w for part in m.group(1).split(",") for w in braces(word[:m.start()] + part + word[m.end():])][:50] if m else [word]
+
+
+def fits(name, pattern):
+    """Whether a wildcard stands for a name, as the shell sees it: * and ? do not stand for a leading dot."""
+    return fnmatch.fnmatchcase(name, pattern) and (name[:1] != "." or pattern[:1] == ".")
+
+
+def chosen(prog, args):
+    """Which files a search opens, by the names its options give: a test of one file name."""
+    wanted, left = [], []
+    for i, a in enumerate(args):
+        m = re.match(r"^--(include|exclude|glob|iglob|type)(?:=(.*))?$|^-([gt])(.*)$", a, re.S)
+        if not m or (m.group(3) and prog not in ("rg", "ugrep")):
+            continue
+        value = m.group(2) or m.group(4) or (args[i + 1] if i + 1 < len(args) else "")
+        kind = m.group(1) or {"g": "glob", "t": "type"}[m.group(3)]
+        value = "*." + value if kind == "type" else value.split("/")[-1] if not value.startswith("!") else "!" + value[1:].split("/")[-1]
+        (left if kind == "exclude" or value.startswith("!") else wanted).extend(braces(value.lstrip("!")))
+    dots = prog != "rg" or any(a in ("--hidden", "--unrestricted", "-.") or re.match(r"^-[a-z]*(\.|uu)", a) for a in args)
+    return lambda name: ((not wanted or any(fnmatch.fnmatchcase(name, w) for w in wanted))
+                         and not any(fnmatch.fnmatchcase(name, w) for w in left) and (dots or name[:1] != "."))
+
+
 # ---------------------------------------------------------------- the facts of one call
 
 class Facts:
@@ -178,6 +227,7 @@ class Facts:
         self.cwd = cwd or "/"
         self.vars = {"HOME": HOME, "USER": "dev-p", "TMPDIR": os.environ.get("TMPDIR", "/tmp")}
         self.writes, self.reads, self.commands, self.hosts, self.sql, self.searches, self.listings = [], [], [], [], [], [], []
+        self.found, self.test, self.names = [], False, False      # what may be a secret behind a wildcard or a search
 
     def expand(self, text):
         def value(m):
@@ -214,7 +264,48 @@ class Facts:
 
     def read(self, path):
         if path and path not in ("-", "$()") and "\n" not in path and len(path) < 1000:
-            self.reads.append(self.place(path))
+            for one in braces(path):
+                self.reads.append(self.place(one))
+                if re.search(r"[*?\[]", one) and not self.names:
+                    self.wildcard(self.named(one))
+
+    def wildcard(self, pattern):
+        """The files that a wildcard stands for, for one second at the most."""
+        end, here, parts = time.time() + 1, ["/"], pattern.strip("/").split("/")
+        if self.test:
+            self.found += [p for p in PRETENDED if len(p.split("/")) == len(parts) + 1 and all(map(fits, p.split("/")[1:], parts))]
+            return
+        for part in parts:
+            there = []
+            for folder in here:
+                if not re.search(r"[*?\[]", part):
+                    there.append(os.path.join(folder, part))
+                elif time.time() < end:
+                    try:
+                        there += [os.path.join(folder, n) for n in os.listdir(folder) if fits(n, part)]
+                    except OSError:
+                        pass
+            here = there
+        self.found += [p for p in here if SECRET_LIKE.search(p)]
+
+    def look(self, folder, opens=lambda name: True):
+        """Goes through a folder that a command would open whole, the nearest folders first, for one second at the most."""
+        top, end = self.named(folder), time.time() + 1
+        if self.test:
+            self.found += [p for p in PRETENDED if p.startswith(top.rstrip("/") + "/") and opens(os.path.basename(p))]
+            return
+        left = collections.deque([top] if "$" not in top else [])
+        while left and time.time() < end:
+            try:
+                with os.scandir(left.popleft()) as entries:
+                    for e in entries:
+                        if SECRET_LIKE.search(e.path):
+                            if opens(e.name) or e.is_dir():
+                                self.found.append(e.path)
+                        elif e.name not in SKIPPED and e.is_dir(follow_symlinks=False):
+                            left.append(e.path)
+            except OSError:
+                pass
 
     def search(self, folder, names=False):
         """A search through a folder: of its texts, or of the names of its files only."""
@@ -234,6 +325,8 @@ class Facts:
         def close():
             nonlocal group
             if group["argv"]:
+                if group["in"] is None and group.get("file") and any(os.path.basename(a) in DATABASE for a in group["argv"]):
+                    group["in"] = self.content(group["file"])
                 self.command(group["argv"], group["in"], depth, windows)
             group = {"argv": [], "in": None}
 
@@ -254,6 +347,7 @@ class Facts:
                     self.write(value, "empty" if want == ">" and not [a for a in group["argv"] if a != ":"] else "write")
                 elif want == "<":
                     self.read(value)
+                    group["file"] = value
                 elif want == "<<<":
                     group["in"] = value
                 else:
@@ -387,6 +481,8 @@ class Facts:
                     if prog == "cp":
                         self.writes and self.writes[-1].update(source=self.place(s)["path"])
             for s in sources:
+                if prog in ("rsync", "scp") or any(re.match(r"^-[a-zA-Z]*[rRa]|^--(recursive|archive)", a) for a in args):
+                    self.look(s)
                 if prog == "mv":
                     self.write(s, "delete")
                 elif prog != "ln":
@@ -411,6 +507,11 @@ class Facts:
             start = [a for a in args[:next((i for i, a in enumerate(args) if a.startswith("-")), len(args))]] or ["."]
             for a in start:
                 self.search(a, names=not any(re.match(r"-(exec|ok)(dir)?$", w) for w in args))
+            ran = [args[i + 1].split("/")[-1] for i, a in enumerate(args[:-1]) if re.match(r"-(exec|ok)(dir)?$", a)]
+            if any(p not in NOT_OPENED for p in ran):
+                told = [(args[i - 1] in ("-not", "!"), args[i + 1]) for i, a in enumerate(args[:-1]) if a in ("-name", "-iname")]
+                for a in start:
+                    self.look(a, chosen("grep", ["--%s=%s" % ("exclude" if no else "include", name) for no, name in told]))
             if "-delete" in args:
                 for a in start:
                     self.write(a, "delete")
@@ -420,6 +521,14 @@ class Facts:
                     names = [args[j + 1] for j, b in enumerate(args[:-1]) if b in ("-name", "-iname", "-path")] or ["*"]
                     for n in names:
                         self.command([b.replace("{}", os.path.join(start[0], n)) for b in args[i + 1:end]], None, depth + 1, False)
+        elif prog == "dropdb":
+            self.sql.append("drop database x")
+        elif prog in CONTAINERS:                                 # a database program inside a container
+            at = next((i for i, a in enumerate(args) if a.split("/")[-1].lower() in DATABASE | SHELLS | {"dropdb"}), None)
+            if at is not None:
+                inside = Facts(self.cwd)
+                inside.command(list(args[at:]), stdin, depth + 1, False)
+                self.sql += inside.sql
         elif prog in ("tar", "unzip"):
             to = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-C", "-d", "--directory")), None)
             if (prog == "unzip" and not any(re.match(r"^-[a-zA-Z]*[lptvzZ]", a) for a in args)) or (prog == "tar" and any(re.match(r"^-?\w*x", a) for a in args[:1])):
@@ -432,9 +541,14 @@ class Facts:
             for a in plain[:1]:
                 self.read(a)
 
+        packs = {"tar": r"^-?[a-zA-Z]*c[a-zA-Z]*$|^--create$", "zip": r"^-[a-zA-Z]*r|^--recurse"}
+        if prog in packs and any(re.match(packs[prog], a) for a in args[:1] + [a for a in args[1:] if a[:1] == "-"]):
+            for a in plain:
+                self.look(a)
         if prog in ("rg", "ugrep") or (prog in ("grep", "egrep", "fgrep") and any(re.match(r"^-[a-zA-Z]*[rR]|^--(dereference-)?recursive", a) for a in args)):
             for a in (plain if any(a in ("-e", "-f", "--regexp", "--file") for a in args) else plain[1:]) or ["."]:
                 self.search(a)
+                self.look(a, chosen(prog, args))
 
         if prog in DATABASE and not (prog == "gbrain" and self.commands[-1]["sub"] in LOOKING):
             text = " ".join(args) + "\n" + (stdin or "")
@@ -574,24 +688,66 @@ def receiver(call, given):
     return "unknown"
 
 
-def limits(call):
-    """How many agents this session has started, by Claude Code's own record, and what the developer allows."""
-    session, allowed = str(call.get("session_id") or ""), {"agents": 5, "opus": False}
-    if session == "test-limit-reached":                          # only for the rule tests; a real session has a long code
-        return {"started": 5, "agents": 5, "opus": False}
-    if session == "test":
-        return {"started": 0, "agents": 5, "opus": False}
-    try:
-        with open("/mnt/c/mybizz/scripts/agent-limits.json", encoding="utf-8") as f:
-            given = json.load(f)
-        if float(given["until"]) > time.time():
-            allowed = {"agents": int(given["agents"]), "opus": given["opus"] is True}
-    except (OSError, ValueError, KeyError, TypeError):
-        pass                                                     # unreadable: the standard holds
-    started = 0
+def under_way(slug):
+    """When the task under way began, and the open tasks of its step, the running ones first: from the ledger. A task begins
+    when the one before it was closed, or when its map was recorded."""
+    done = subprocess.run(["bash", LEDGER, """
+        WITH t AS (SELECT * FROM tasks WHERE project_slug = '%s' AND status <> 'superseded')
+        SELECT 'since', coalesce(floor(extract(epoch FROM max(greatest(created_at, completed_at)))), 0) FROM t;
+        WITH t AS (SELECT * FROM tasks WHERE project_slug = '%s' AND status <> 'superseded'),
+             l AS (SELECT run, step_number, ticket FROM t ORDER BY greatest(created_at, started_at, completed_at) DESC, id DESC LIMIT 1)
+        SELECT 'task', t.status, t.run, t.step_number, t.ticket, t.task_no, t.title FROM t JOIN l USING (run, step_number, ticket)
+        WHERE t.status <> 'complete' ORDER BY t.status = 'in_progress' DESC, t.task_no;""" % (slug, slug)],
+                          capture_output=True, text=True, timeout=20)
+    if done.returncode:
+        raise OSError("the ledger gave no answer")
+    rows = [line.split("|", 6) for line in done.stdout.split("\n") if line]
+    return float(rows[0][1]), [dict(zip(("status", "run", "step", "ticket", "no", "title"), r[1:])) for r in rows[1:]]
+
+
+def names_opus(slug, task):
+    """Whether the recorded task map names Opus for this task: the key "model" of the task holds the word opus."""
+    import yaml
+    for path in glob.glob("/mnt/c/dev/dev-%s/%s-project-library/pdlf-outputs/*/tasks/*map.yaml" % (slug, slug)):
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        step = str(data.get("step")).upper().zfill(2)
+        if (str(data.get("project")), str(data.get("run")), step, str(data.get("ticket") or "")) == (slug, task["run"], task["step"], task["ticket"]):
+            return any(str(t.get("task")) == task["no"] and str(t.get("title")) == task["title"]
+                       and "opus" in json.dumps(t.get("model") or "").lower() for t in data["tasks"])
+    return False
+
+
+def limits(call, project):
+    """How many agents were started for the task under way (outside a PDLF run: in this session), and whether Opus is allowed."""
+    session, opus = str(call.get("session_id") or ""), "opus" in str((call.get("tool_input") or {}).get("model")).lower()
+    pretended = {"test": 0, "test-last-agent": AGENTS_PER_TASK - 1, "test-limit-reached": AGENTS_PER_TASK, "test-opus-in-map": 0}
+    if session in pretended:                                      # only for the rule tests; a real session has a long code
+        return {"started": pretended[session], "agents": AGENTS_PER_TASK, "opus": session == "test-opus-in-map"}
+    since, allowed, together = 0, False, 1
+    if project:
+        try:
+            since, tasks = under_way(project[4:])
+            now = [t for t in tasks if t["status"] == "in_progress"] or tasks[:1]
+            together = max(1, min(TASKS_TOGETHER, len(now)))
+            allowed = opus and any(names_opus(project[4:], t) for t in now)
+        except Exception:                                        # unknown: the whole session counts, and no Opus
+            since, allowed, together = 0, False, 1
+    times = []
     if re.fullmatch(r"[\w-]+", session):
-        started = len(glob.glob("%s/.claude/projects/*/%s/subagents/**/*.meta.json" % (HOME, session), recursive=True))
-    return dict(allowed, started=started)
+        times = [os.path.getmtime(p) for p in glob.glob("%s/.claude/projects/*/%s/subagents/**/*.meta.json" % (HOME, session), recursive=True)]
+    # Agents allowed a moment ago, of which Claude Code has no record yet: several can be started in one message
+    recent = [t for t in promised(session) if t > time.time() - 120]
+    waiting = max(0, len(recent) - sum(t >= min(recent) for t in times)) if recent else 0
+    return {"started": sum(t >= since for t in times) + waiting, "agents": AGENTS_PER_TASK * together, "opus": allowed}
+
+
+def promised(session):
+    try:
+        with open("%s/starts-%s" % (QUEUE, session), encoding="utf-8") as f:
+            return [float(line) for line in f if line.strip()]
+    except (OSError, ValueError):
+        return []
 
 
 def handed(call, project, place):
@@ -615,11 +771,31 @@ def handed(call, project, place):
     return sorted(found)
 
 
+def settings():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def closed(call, f):
+    """Whether the sandbox or a refused reading in Claude Code's settings already keeps a place from this call."""
+    data = {"sandbox": {"enabled": True, "filesystem": {"denyRead": [PRETENDED[1]]}}} if f.test else settings()
+    places = [m.group(1).lower() for m in (re.match(r"^Read\(/(/[^*]+?)(?:/\*\*)?\)$", r) for r in data.get("permissions", {}).get("deny", [])) if m]
+    box = data.get("sandbox", {})
+    if call.get("tool_name") == "Bash" and box.get("enabled") and not (call.get("tool_input") or {}).get("dangerouslyDisableSandbox") \
+            and not any(c["prog"] in UNBOXED for c in f.commands):
+        places += [p.lower() for p in box.get("filesystem", {}).get("denyRead", [])]
+    return lambda path: any(path == p or path.startswith(p + "/") for p in places)
+
+
 def facts_of(call):
     given = call.get("tool_input")
     given = given if isinstance(given, dict) else {}
     tool, cwd = call.get("tool_name") or "", call.get("cwd") or "/"
     f, edits = Facts(cwd), []
+    f.test, f.names = str(call.get("session_id") or "").startswith("test"), tool == "Glob"      # Glob opens no file
     if tool == "Bash":
         f.shell(str(given.get("command") or ""))
     elif tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
@@ -646,6 +822,8 @@ def facts_of(call):
         if tool != "Read":
             pattern = str(given.get("pattern") or "") if tool == "Glob" else ""
             f.search(pattern if re.match(r"^(/|~|[A-Za-z]:)", pattern) else os.path.join(str(given.get("path") or cwd), pattern), names=tool == "Glob")
+            if tool == "Grep":
+                f.look(str(given.get("path") or cwd), chosen("grep", ["--%s=%s" % (k, given[k]) for k in ("glob", "type") if given.get(k)]))
 
     kind = str(call.get("agent_type") or "").lower()
     if kind in AGENTS:
@@ -657,12 +835,15 @@ def facts_of(call):
     m = re.match(r"^/mnt/c/dev/(dev-mb-\d-[a-z]+)(?:/|$)", start)
     project = m.group(1) if m else next((p for w, p in WORKSPACES.items()
                                          if re.match(r"^/home/dev-p/claude-workspace/" + w + r"(/|$)", f.named(opened).lower())), "")
+    kept = closed(call, f) if f.found else None
+    found = sorted({p.lower() for p in f.found if not kept(p.lower())}) if kept else []
     keeper = bool(re.match(r"^/home/dev-p/claude-workspace/projects-cupcake(/|$)", f.named(opened).lower()))   # the only session that drafts rules
     return {"actor": actor, "agent_type": kind, "project": project, "rulekeeper": keeper,
             "handed": handed(call, project, f.place) if project and actor in ("subagent", "qc") else [], "writes": f.writes, "reads": f.reads,
             "commands": f.commands, "hosts": f.hosts, "sql": f.sql, "edits": edits, "searches": f.searches, "listings": f.listings,
+            "found": found,
             "to": receiver(call, given) if tool == "SendMessage" else "",
-            "limits": limits(call) if tool in ("Agent", "Task") else {}}
+            "limits": limits(call, project) if tool in ("Agent", "Task") else {}}
 
 
 # ---------------------------------------------------------------- the answer
@@ -679,11 +860,49 @@ def stop(why):
     sys.exit(2)
 
 
+def patience():
+    """How long this gate may take: what Claude Code waits for it, less a margin. After that Claude Code would go on without it."""
+    waits = [h.get("timeout") for e in settings().get("hooks", {}).get("PreToolUse", []) for h in e.get("hooks", [])
+             if "cupcake-gate.py" in str(h.get("command"))]
+    return min([w for w in waits if isinstance(w, (int, float))] or [60]) - 8
+
+
+def turn(names, end):
+    """Takes the first of these places in the queue that comes free, and holds it until the gate ends. None: none came free."""
+    try:
+        os.makedirs(QUEUE, mode=0o700, exist_ok=True)
+        files = [open(os.path.join(QUEUE, n), "a+", encoding="utf-8") for n in names]
+    except OSError:
+        return True                                              # no queue: Cupcake judges all the same
+    while True:
+        for f in files:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except OSError:
+                pass
+        if time.time() > end:
+            return None
+        time.sleep(random.uniform(0.03, 0.09))
+
+
+def busy():
+    print("NOT JUDGED, so this action is refused: too many actions were waiting to be judged. Nothing is broken and no rule was "
+          "applied. Send the action again, with fewer at the same time.", file=sys.stderr)
+    sys.exit(2)
+
+
 def main():
+    end = time.time() + patience()
     try:
         call = json.load(sys.stdin)
         if call.get("hook_event_name") != "PreToolUse":
             sys.exit(0)
+        starts, session = None, str(call.get("session_id") or "")
+        if call.get("tool_name") in ("Agent", "Task") and re.fullmatch(r"[\w-]+", session) and not session.startswith("test"):
+            starts = turn(["starts-" + session], end)            # one start of a session after another, so that each is counted
+            if starts is None:
+                busy()
         call["mybizz"] = facts_of(call)
         for key in ("session_id", "transcript_path", "cwd"):
             call[key] = str(call.get(key) or "")
@@ -702,13 +921,16 @@ def main():
         listed, missing = [], ["rules.list"]
     if missing or not listed:
         stop("rules are missing: %s." % ", ".join(missing or ["all"]))
+    mine = turn(["turn-%d" % n for n in range(AT_ONCE)], end - 5)
+    if mine is None:
+        busy()
     try:
         done = subprocess.run([CUPCAKE, "eval", "--harness", "claude", "--policy-dir", FALLBACK], input=json.dumps(call),
-                              capture_output=True, text=True, timeout=SECONDS,
-                              env=dict(os.environ, PATH="/usr/local/bin:/usr/bin:/bin"))
+                              capture_output=True, text=True, timeout=min(SECONDS, max(1, end - time.time())),
+                              env=dict(os.environ, PATH="/usr/local/bin:/usr/bin:/bin", GOGC="400"))
         answer = json.loads(done.stdout.strip().split("\n")[-1])["hookSpecificOutput"] if done.returncode == 0 else {}
     except subprocess.TimeoutExpired:
-        stop("no answer within %d seconds." % SECONDS)
+        stop("no answer in time.")
     except BaseException as fault:
         stop("%s: %s." % (type(fault).__name__, str(fault)[:200]))
     decision = answer.get("permissionDecision")
@@ -716,6 +938,9 @@ def main():
         refuse(answer.get("permissionDecisionReason") or "Refused by Cupcake.")
     if decision != "allow":
         stop("exit code %s. %s" % (done.returncode, done.stderr.strip()[-300:]))
+    if starts not in (None, True):                               # this agent now starts
+        starts.write("%f\n" % time.time())
+        starts.flush()
 
 
 if __name__ == "__main__":

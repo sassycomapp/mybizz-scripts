@@ -13,7 +13,7 @@
 Every command that records something also writes the step progress log, {project}-project-library/step-progress-log.md: the
 tasks of the step under way, for David to read. It is a view of the ledger; nothing reads it back.
 
-The forms of the map, the job sheet, the criteria and the verdict stand at the top of check-task.py.
+The forms of the map, the job sheet and the verdict stand at the top of check-task.py.
 
 Who runs a command is read from Claude Code's own record, never from what the caller says. The program signs in to the
 ledger as pdlf_checker; the ledger refuses what is not allowed, whatever this program does.
@@ -159,7 +159,7 @@ def live(path):
     sheet = ct.read_sheet(path)
     task = row(sheet)
     if task["hash"] != ct.content(path):
-        raise Refused("the job sheet, its extract or its criteria are not the ones that were recorded")
+        raise Refused("the job sheet or its files are not the ones that were recorded")
     if task["status"] != "in_progress":
         raise Refused(f"the task is {task['status']}, not under way")
     return sheet, task
@@ -205,7 +205,7 @@ def do_start(path):
     if not task["hash"]:
         raise Refused("the task has no recorded job sheet and cannot start")
     if task["hash"] != ct.content(path):
-        raise Refused("the job sheet, its extract or its criteria are not the ones that were recorded")
+        raise Refused("the job sheet or its files are not the ones that were recorded")
     who, kind, moment = caller("start", path)          # the record's own clock: what is sent together with the start counts
     if "/" not in who or kind in AGENTS:
         raise Refused(f"a task is started by the subagent that does it; the caller is {AGENTS.get(kind, 'the session itself')}")
@@ -232,9 +232,7 @@ def evidence(sheet, task):
 
 def do_check(path):
     sheet, task = live(path)
-    wrong, looks = evidence(sheet, task)
-    for look in looks:
-        print("LOOK     " + look)
+    wrong, _looks = evidence(sheet, task)
     if wrong:
         sql(f"UPDATE tasks SET evidence_at = NULL WHERE {where(sheet)};")
         raise Refused(f"{len(wrong)} reason(s):\n   " + "\n   ".join(wrong))
@@ -257,11 +255,12 @@ def do_pass(path, verdict_path):
     if verdict["findings"]:
         raise Refused("the verdict holds findings; the work goes back to the agent that did it:\n   "
                       + "\n   ".join(f"{f['place']}: {f['correction']} [{f['rule']}]" for f in verdict["findings"]))
-    seen = ct.Record(who).seen()
-    for text in ct.finished(sheet, ct.Record(task["session"], task["since"])) + [sheet["criteria"]]:
-        got, total = ct.reached(ct.text_of(text), seen)
-        if got < total:
-            raise Refused(f"the QC did not open this whole: {text} ({got} of {total} lines)")
+    # What an earlier QC of this task was shown is not read again: the first reads all, a later one what was changed since.
+    seen = "\n".join(ct.Record(one).seen() for one in dict.fromkeys([who] + ct.qcs_of(who, path)))
+    for text in ct.inspection(sheet, ct.Record(task["session"], task["since"])):
+        lines = ct.unseen(ct.text_of(text), seen)
+        if lines:
+            raise Refused(f"the QC did not open this whole: {text} (lines {ct.ranges(lines)})")
     sql(f"UPDATE tasks SET qc_at = now(), qc_by = {q(who)}, qc_hash = {q(ct.fingerprint(sheet))} WHERE {where(sheet)};")
     print(f"PASSED: the work, by the QC {who}")
 

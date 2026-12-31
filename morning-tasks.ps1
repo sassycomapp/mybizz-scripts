@@ -96,7 +96,7 @@ if ((Days-Since $s.weekly) -ge 7) {
   if ($LASTEXITCODE -eq 0) { Write-Log 'cache-clean' 'OK' } else { Write-Log 'cache-clean' "FAILED (exit $LASTEXITCODE)" }
   if ($ok) {
     $s.weekly = $todayText
-    $notes += 'The weekly backup is done. Today, in OpenCode (build mode): run /mb-memory-system-diagnostic and answer yes to the dream cycle at its end.'
+    $notes += 'The weekly backup is done. Today, in Claude Code: run /mb-memory-system-diagnostic and answer yes to the dream cycle at its end.'
   }
 }
 

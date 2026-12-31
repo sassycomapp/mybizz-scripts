@@ -19,14 +19,16 @@ GATE = "/mnt/c/mybizz/scripts/cupcake-gate.py"
 LIVE = "/home/dev-p/.config/cupcake/policies/claude/"
 
 
-def message_of(rule):
+def message_of(rule, label):
+    """The message that a test expects: a rule can hold several, each in the source as - **Label:** "the message"."""
     source = open(RULES + rule + ".md", encoding="utf-8").read()
-    return re.search(r"## Message shown to the agent on block\s+\"(.+?)\"\s*\n", source, re.S).group(1)
+    part = source.split("## Message shown to the agent on block", 1)[1].split("\n## ", 1)[0]
+    return re.search(r'(?m)^- \*\*%s:\*\* "(.+)"\s*$' % re.escape(label), part).group(1)
 
 
 def judge(test):
     start = time.time()
-    done = subprocess.run(["python3", GATE], input=json.dumps(test["call"]), capture_output=True, text=True, timeout=60,
+    done = subprocess.run(["python3", GATE], input=json.dumps(test["call"]), capture_output=True, text=True, timeout=320,
                           env=dict(os.environ, CLAUDE_PROJECT_DIR=test["call"]["cwd"]))
     took = time.time() - start
     if done.returncode != 0:
@@ -51,7 +53,7 @@ def main():
             if test["expect"] == "allow":
                 good = answer == "allow"
             else:
-                good = isinstance(answer, tuple) and answer[0] == "deny" and message_of(test["rule"]) in answer[1]
+                good = isinstance(answer, tuple) and answer[0] == "deny" and message_of(test["rule"], test["message"]) in answer[1]
             if not good:
                 wrong.append((test, answer))
     print("%-42s %8s %8s" % ("RULE", "refused", "allowed"))

@@ -24,7 +24,7 @@ if want != "status":
     for h in mine:
         hooks.remove(h)
     if want == "on":
-        hooks.insert(0, {"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 60}]})
+        hooks.insert(0, {"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 300}]})
     draft = path + ".new"
     with open(draft, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)

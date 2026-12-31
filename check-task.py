@@ -2,11 +2,12 @@
 """Compare a task's job sheet with the record of the agent that did the task, and test the finished work. Read-only.
 
   python3 /mnt/c/mybizz/scripts/check-task.py sheet SHEET                    is the job sheet complete and right
-  python3 /mnt/c/mybizz/scripts/check-task.py criteria CRITERIA EXTRACT      are the criteria complete and right
   python3 /mnt/c/mybizz/scripts/check-task.py work SHEET SESSION [--since T]  the evidence of the finished task
   python3 /mnt/c/mybizz/scripts/check-task.py reached SESSION DOCUMENT ...    how much of a document reached an agent
 
-The files of a task stand together in the step's tasks folder. Each is YAML, except the extract, which extract.py writes.
+The files of a task stand in the step's tasks folder, each in YAML. The Librarian's files stand in its librarian folder, each
+written by extract.py and small: task-NN-extract.md holds what governs the whole task; task-NN-rules-SUBJECT-extract.md the
+rules of one subject; task-NN-SUBJECT-extract.md what the work is about.
 
 The task map, by the Controller. Its name ends with map.yaml:
   project, run, step                    ticket: only for a ticket of the build loop
@@ -15,29 +16,27 @@ The task map, by the Controller. Its name ends with map.yaml:
       title: ...
       output: ...                       what the task delivers
       scope: ...                        what belongs to it, and what does not
-      difficulty: ...                   what makes it easy or hard, for the choice of model and effort
+      model: sonnet                     sonnet, or opus where the work needs it: the agent that does the task, and its QC
+      effort: medium                    low, medium or high
+      size: 180000                      characters: what the task must read, and three times what it writes
       minutes: 60                       its time limit
       needs: []                         the tasks it depends on, by number
       writes: [..]                      the files it writes
 
-The criteria, by the QC. Their name ends with task-NN-criteria.yaml:
+The job sheet, by the Orchestrator. Its name ends with task-NN.yaml:
   project, run, step, task, ticket
-  criteria:
-    - must: ...                         what the finished work must meet
-      sources: [2, 5]                   passages of the extract by number, or "FILE > HEADING" for an approved intent or a test
+  map: ..   extract: ..                 the task map, and the file of what governs the whole task
+  criteria:                             what the finished work must meet
+    - must: ...
+      sources: [2, "rules-roles:1"]     passage 2 of the extract, passage 1 of the file rules-roles, or "FILE > HEADING" for an approved intent or a test
       run: "check-screens.py mb-1-fda app1"    proved by a check program of C:\\mybizz\\scripts, or
       results: FILE.xml                        by test results in which every test passed, or
       read: ...                                by reading: what the QC looks at
-  no_rule: [{passage: 3, why: ..}]      a passage that states no rule to prove. Every other passage has a criterion
-
-The job sheet, by the Orchestrator. Its name ends with task-NN.yaml. It points to the other three and copies none of them:
-  project, run, step, task, ticket
-  map: ..   extract: ..   criteria: ..
+  no_rule: [{passage: 3, why: ..}]      a passage that states no rule to prove. Every other passage of the extract and the files of rules has a criterion
   items:                                the work, in order
     - do: ...
       outputs: [..]
-      passages: [1, 4]                  the passages of the extract that govern this item. One that no item names governs the whole task
-      material: [..]                    the Librarian's files by type of data that this item needs, and no other
+      files: [..]                       the Librarian's files this item needs, and no other. Every file of rules of the task is in one item
   full: [..]                            opened in full beside the extract, such as the result of an earlier task
   pointers: [..]                        opened when the work touches them
   skills: [..]
@@ -60,13 +59,18 @@ WRITES = re.compile(r">|\bcp\b|\bmv\b|\btee\b|sed -i|\.write\(|write_text|dump\(
 ENOUGH = 40                                  # a line this long is told apart from every other line
 LONGEST = 1500                               # the Read tool cuts a line after 2,000 characters
 CLOSED = re.compile(r"^/mnt/c/(dev/project-library-global/(?!test-suite/)|pdlf/pdlf-library/(specifications|policy|docs)-local/|dev/dev-[^/]+/[^/]+-project-library/docs(-local)?/)")   # the Librarian's
-ONE_FILE = 80_000                            # a file that opens in one go
-MOST = 480_000                               # what one task is given: 120,000 tokens, 30% of the context window, at four characters a token
+RULES = re.compile(r"-task-\d+-(rules-[\w-]+)-extract\.md$")       # a file of rules: each of its passages has a criterion
+REFERENCE = re.compile(r"rules-[\w-]+:\d+")
+MOST = 150_000                               # what a task must open: the job sheet, the Librarian's files and the documents under full
+SIZE = 300_000                               # a task's size in the map: what it reads, and three times what it writes
+TICKET = 2                                   # a ticket is one task for five steps: both figures twice
+COVERAGE = ("The criteria of the job sheet cover every rule that governs this work and state what it must make possible. "
+            "A rule without its criterion is a finding [the extract and the files of rules]")
 LATER = re.compile(r"\b(?:TODO|TBD|FIXME)\b|to be (?:decided|confirmed|added|written)|"
                    r"(?:left|deferred|decided) (?:for|to|in) (?:a )?later|in a later (?:step|session|run)", re.I)
 
 
-PARTS = ("map", "extract", "criteria")        # the files a job sheet joins
+PARTS = ("map", "extract")                    # the files a job sheet joins to its items
 
 
 class CannotRun(Exception):
@@ -108,7 +112,8 @@ def read_yaml(path, what):
 
 def read_sheet(path):
     sheet = read_yaml(path, "the job sheet")
-    for key in ("full", "items", "pointers", "skills"):
+    sheet["path"] = os.path.abspath(disk(path))
+    for key in ("full", "items", "pointers", "skills", "criteria", "no_rule"):
         sheet[key] = sheet.get(key) or []
     for key in ("full", "pointers"):
         sheet[key] = [disk(p) for p in sheet[key]]
@@ -116,25 +121,27 @@ def read_sheet(path):
         sheet[key] = disk(str(sheet.get(key) or ""))
     for item in sheet["items"]:
         item["outputs"] = [disk(p) for p in item.get("outputs") or []]
-        item["passages"] = item.get("passages") or []
-        item["material"] = [disk(p) for p in item.get("material") or []]
+        item["files"] = [disk(p) for p in item.get("files") or []]
     return sheet
 
 
 def content(path):
-    """One value for a job sheet with its extract and its criteria: what the ledger records, and what a start is held to.
-    The front matter of the extract does not count, because the program that saves a document writes it."""
+    """One value for a job sheet with the Librarian's files it names: what the ledger records, and what a start is held to.
+    The front matter of a file does not count, because the program that saves a document writes it."""
     sheet, total = read_sheet(path), hashlib.sha256(text_of(path).encode())
-    for key in ("extract", "criteria"):
-        if sheet[key]:
-            total.update(hashlib.sha256(re.sub(r"\A---\n.*?\n---\n\n?", "", text_of(sheet[key]), count=1, flags=re.S).encode()).digest())
-    for path in material(sheet):
-        total.update(hashlib.sha256(re.sub(r"\A---\n.*?\n---\n\n?", "", text_of(path) if os.path.isfile(path) else "", count=1, flags=re.S).encode()).digest())
+    for one in ([sheet["extract"]] if sheet["extract"] else []) + files_of(sheet):
+        text = text_of(one) if os.path.isfile(one) else ""
+        total.update(hashlib.sha256(re.sub(r"\A---\n.*?\n---\n\n?", "", text, count=1, flags=re.S).encode()).digest())
     return total.hexdigest()
 
 
-def material(sheet):
-    return list(dict.fromkeys(p for item in sheet["items"] for p in item.get("material") or []))
+def files_of(sheet):
+    """The Librarian's files that the items name."""
+    return list(dict.fromkeys(p for item in sheet["items"] for p in item.get("files") or []))
+
+
+def rule_files(sheet):
+    return [p for p in files_of(sheet) if RULES.search(p)]
 
 
 def outputs(sheet):
@@ -160,6 +167,22 @@ def passages_of(sheet):
         raise CannotRun(f"{sheet['extract']}: {problem}")
 
 
+def governing(text):
+    """A document without its front matter and its last section, Links: these lead to other documents and govern no work, so a
+    change of them does not send finished work back."""
+    text = re.sub(r"\A---\n.*?\n---\n", "", text, count=1, flags=re.S)
+    links = section(text, "Links")
+    return text[:-len(links)] if links and text.endswith(links) else text
+
+
+def rules_of(sheet):
+    """{reference: passage} of every rule a criterion accounts for: 2 is passage 2 of the extract, "rules-x:3" passage 3 of that file."""
+    found = dict(enumerate(passages_of(sheet), 1))
+    for path in rule_files(sheet):
+        found.update((f"{RULES.search(path)[1]}:{n}", p) for n, p in enumerate(passages_of({"extract": path}), 1))
+    return found
+
+
 def section(text, heading):
     """The text under a heading, down to the next heading of its own level or higher. None when there is no such heading."""
     lines, code, start, level = text.split("\n"), False, None, 0
@@ -182,7 +205,16 @@ def check_map(data):
     if not tasks or [t.get("task") for t in tasks] != list(range(1, len(tasks) + 1)):
         return wrong + ["a map lists its tasks as 1, 2, 3 and so on"]
     for t in tasks:
-        wrong += [f"task {t['task']} does not state its {key}" for key in ("title", "output", "scope", "difficulty", "writes") if not t.get(key)]
+        wrong += [f"task {t['task']} does not state its {key}" for key in ("title", "output", "scope", "writes") if not t.get(key)]
+        if t.get("model") not in ("sonnet", "opus"):
+            wrong.append(f"task {t['task']}: model is sonnet or opus")
+        if t.get("effort") not in ("low", "medium", "high"):
+            wrong.append(f"task {t['task']}: effort is low, medium or high")
+        most = SIZE * (TICKET if data.get("ticket") else 1)
+        if type(t.get("size")) is not int or t["size"] < 1:
+            wrong.append(f"task {t['task']} does not state its size in characters: what it must read, and three times what it writes")
+        elif t["size"] > most:
+            wrong.append(f"task {t['task']} has a size of {t['size']:,} characters, more than {most:,}: divide it")
         if type(t.get("minutes")) is not int or t["minutes"] < 1:
             wrong.append(f"task {t['task']} does not state its time limit in minutes")
         if not isinstance(t.get("needs"), list) or not all(type(n) is int and 0 < n < t["task"] for n in t["needs"]):
@@ -190,8 +222,8 @@ def check_map(data):
     return wrong
 
 
-def check_criteria(data, passages):
-    """What is wrong with the criteria of a task, beside its extract."""
+def check_criteria(data, rules):
+    """What is wrong with the criteria of a job sheet, beside the rules of its files."""
     wrong, met = [], set()
     if not data.get("criteria"):
         wrong.append("there is no criterion")
@@ -207,10 +239,10 @@ def check_criteria(data, passages):
             wrong.append(f"criterion {number} names no source")
             continue
         for source in c["sources"]:
-            if type(source) is int:
+            if type(source) is int or REFERENCE.fullmatch(str(source)):
                 met.add(source)
-                if not 1 <= source <= len(passages):
-                    wrong.append(f"criterion {number}: the extract has no passage {source}")
+                if source not in rules:
+                    wrong.append(f"criterion {number}: the files of the task have no passage {source}")
                 continue
             file, _mark, heading = str(source).partition(" > ")
             if not os.path.isfile(disk(file)):
@@ -221,7 +253,8 @@ def check_criteria(data, passages):
         met.add(row.get("passage"))
         if len(str(row.get("why") or "").strip()) < 10:
             wrong.append(f"passage {row.get('passage')} is without a criterion, and no reason is given")
-    return wrong + [f"passage {n} of the extract has no criterion: {p['name']}" for n, p in enumerate(passages, 1) if n not in met]
+    return wrong + [f"passage {n} of the {'extract' if type(n) is int else 'files of rules'} has no criterion: {p['name']}"
+                    for n, p in rules.items() if n not in met]
 
 
 def check_extract(sheet):
@@ -247,7 +280,7 @@ def check_sheet(sheet):
     wrong = [f"the job sheet has no {key}" for key in ("project", "run", "step", "task") + PARTS if not sheet.get(key)]
     if wrong:
         return wrong
-    ends = {"map": "map.yaml", "extract": f"task-{int(sheet['task']):02d}-extract.md", "criteria": f"task-{int(sheet['task']):02d}-criteria.yaml"}
+    ends = {"map": "map.yaml", "extract": f"task-{int(sheet['task']):02d}-extract.md"}
     for key in PARTS:
         if not sheet[key].endswith(ends[key]):
             wrong.append(f"the name of the {key} ends with {ends[key]}: {sheet[key]}")
@@ -262,35 +295,40 @@ def check_sheet(sheet):
     faults, words = check_extract(sheet)
     if faults:
         return wrong + faults
-    passages, criteria = passages_of(sheet), read_yaml(sheet["criteria"], "the criteria")
-    if name_of(criteria) != name_of(sheet) or criteria.get("task") != sheet["task"]:
-        wrong.append("the criteria belong to another task")
-    wrong += check_criteria(criteria, passages)
     if not outputs(sheet):
         wrong.append("no item names an output")
     for number, item in enumerate(sheet["items"], 1):
         if not item.get("do"):
             wrong.append(f"item {number} does not say what is done")
-        wrong += [f"item {number}: the extract has no passage {n}" for n in item["passages"] if type(n) is not int or not 1 <= n <= len(passages)]
     wrong += [f"no such document: {p}" for p in sheet["full"] + sheet["pointers"] if not os.path.exists(p)]
     wrong += [f"a document reaches the subagent as passages of the extract, not under pointers: {p}" for p in sheet["pointers"] if CLOSED.match(p)]
-    for path in material(sheet):
+    stem, one_file, broken = sheet["extract"][:-len("extract.md")], load("extract").ONE_FILE, False
+    wrong += [f"a file of rules that no item names: {p}" for p in sorted(glob.glob(glob.escape(stem) + "rules-*-extract.md")) if p not in files_of(sheet)]
+    for path in [sheet["extract"]] + files_of(sheet):
         if not os.path.isfile(path) or not path.endswith("-extract.md"):
-            wrong.append(f"material is a file that the Librarian made: {path}")
+            wrong.append(f"a file under 'files' is one that the Librarian made: {path}")
+            broken = True
             continue
-        done = subprocess.run([sys.executable, os.path.join(HERE, "extract.py"), "check", path], capture_output=True, text=True, timeout=300)
-        if done.returncode:
-            wrong.append(f"the material {os.path.basename(path)}: {(done.stdout + done.stderr).strip()[:300]}")
-        if len(text_of(path)) > ONE_FILE:
-            wrong.append(f"the material {os.path.basename(path)} holds {len(text_of(path)):,} characters, more than {ONE_FILE:,}: divide it")
-    size = len(text_of(sheet["criteria"])) + sum(len(text_of(p)) for p in material(sheet) if os.path.isfile(p)) + sum(len(p["text"]) for p in passages) + sum(len(text_of(p)) for p in sheet["full"] if os.path.isfile(p))
-    if size > MOST:
-        wrong.append(f"the task must open {size:,} characters, more than {MOST:,}: cut it into smaller tasks, or name sections")
+        if path != sheet["extract"]:
+            done = subprocess.run([sys.executable, os.path.join(HERE, "extract.py"), "check", path], capture_output=True, text=True, timeout=300)
+            if done.returncode:
+                wrong.append(f"the file {os.path.basename(path)}: {(done.stdout + done.stderr).strip()[:300]}")
+                broken = True
+        if len(text_of(path)) > one_file:
+            wrong.append(f"the file {os.path.basename(path)} holds {len(text_of(path)):,} characters, more than {one_file:,}: divide it by subject")
+    if broken:
+        return wrong
+    wrong += check_criteria(sheet, rules_of(sheet))
+    size = sum(len(text_of(p)) for p in dict.fromkeys([sheet["path"], sheet["extract"]] + files_of(sheet) + sheet["full"]) if os.path.isfile(p))
+    most = MOST * (TICKET if sheet.get("ticket") else 1)
+    if size > most:
+        wrong.append(f"the task must open {size:,} characters, more than {most:,}: cut it into smaller tasks, or name sections")
     try:
         listing = load("reading-list").ReadingList(words[0], sheet["project"], sheet["run"], words[4::2]).build()
     except SystemExit as problem:
         raise CannotRun(str(problem))
-    named, told = set(sheet["full"]) | set(sheet["pointers"]) | set(outputs(sheet)), text_of(sheet["extract"])
+    named = set(sheet["full"]) | set(sheet["pointers"]) | set(outputs(sheet))
+    told = "\n".join(text_of(p) for p in [sheet["extract"]] + files_of(sheet))
     windows = load("extract").windows
     for row in listing.rows():
         if row["group"] in ("open", "built", "tests") and row["path"] not in named and windows(row["path"]) not in told:
@@ -371,20 +409,22 @@ def reached(text, seen):
 
 
 def check_reading(sheet, record):
-    """Every governing passage reached the agent before the work it governs, and again after each clearing of its memory."""
+    """The extract and the documents under full reached the agent before the work, the files of an item before that item's
+    output, and each again after a clearing of its memory."""
     wrong, own, passages = [], set(outputs(sheet)), passages_of(sheet)
     extract = load("extract")
     title = lambda n: f"passage {n} of the extract, {passages[n - 1]['name']}"
-    given = {n for item in sheet["items"] for n in item["passages"]}
-    work = [(f"item {number}", item["outputs"], [(title(n), passages[n - 1]["text"]) for n in item["passages"]]
-             + [(f"the material {os.path.basename(p)}", text_of(p)) for p in item.get("material") or []])
+    work = [(f"item {number}", item["outputs"], [(f"the file {os.path.basename(p)}", text_of(p)) for p in item.get("files") or []])
             for number, item in enumerate(sheet["items"], 1) if item["outputs"]]
-    work.append(("the task", outputs(sheet), [(title(n), p["text"]) for n, p in enumerate(passages, 1) if n not in given]
-                 + [(d, text_of(d)) for d in sheet["full"] if d not in own]))
-    for n, p in enumerate(passages, 1):                      # a rule that was changed while the work was under way
+    work.append(("the task", outputs(sheet), [(title(n), p["text"]) for n, p in enumerate(passages, 1)]
+                 + [(d, governing(text_of(d))) for d in sheet["full"] if d not in own]))
+    quoted = [(title(n), p) for n, p in enumerate(passages, 1)]
+    for path in files_of(sheet):
+        quoted += [(f"passage {n} of {os.path.basename(path)}, {p['name']}", p) for n, p in enumerate(passages_of({"extract": path}), 1)]
+    for label, p in quoted:                                  # a source that was changed while the work was under way
         source = extract.disk(p["name"].partition(" > ")[0])
         if source not in own and (not os.path.isfile(source) or p["text"] not in text_of(source)):
-            wrong.append(f"the source has changed since the extract was made: {title(n)}. The Librarian makes it again")
+            wrong.append(f"the source has changed since the extract was made: {label}. The Librarian makes it again")
     for output in own:
         if all(record.first_write(part, output) is None for part in record.parts):
             wrong.append(f"the record shows no writing of {output}")
@@ -463,9 +503,10 @@ def check_work(sheet):
         elif os.path.isfile(output) and output.endswith((".md", ".yaml", ".py", ".html")):
             wrong += [f"a note leaves work for later: {output}:{n}: {line.strip()[:120]}"
                       for n, line in enumerate(text_of(output).split("\n"), 1) if LATER.search(line)]
-    passages = passages_of(sheet)
-    for check in read_yaml(sheet["criteria"], "the criteria").get("criteria") or []:
-        check["rule"] = "; ".join(passages[s - 1]["name"] if type(s) is int else str(s) for s in check["sources"])
+    rules = rules_of(sheet)
+    looks.append(COVERAGE)
+    for check in (dict(c) for c in sheet["criteria"]):
+        check["rule"] = "; ".join(rules[s]["name"] if s in rules else str(s) for s in check["sources"])
         if check.get("run"):
             command, bad = program(check["run"])
             if bad:
@@ -506,7 +547,7 @@ def check_verdict(verdict, looks):
              if not isinstance(f, dict) or len(str(f.get(key) or "").strip()) < 5]
     if verdict["findings"]:
         return wrong
-    same = lambda text: re.sub(r"\s+", " ", str(text)).strip()
+    same = lambda text: re.sub(r"^LOOK ", "", re.sub(r"\s+", " ", str(text)).strip())     # with or without the word LOOK
     answers = {same(a.get("look")): a for a in verdict.get("answers") or []}
     for look in looks:
         given = answers.get(same(look))
@@ -524,6 +565,54 @@ def finished(sheet, record):
         else:
             found.append(output)
     return [p for p in dict.fromkeys(found) if p.endswith(TEXTS) and os.path.isfile(p)]
+
+
+def qcs_of(session, sheet_path):
+    """The QCs of a session, called by it or its Orchestrator, that have handed in a verdict on this job sheet."""
+    root, found = session.split("/")[0], []
+    if not re.fullmatch(r"[\w-]+", root):
+        return found
+    handed, agents = re.compile(rf"pdlf-task\.py\s+pass\s+\S*{re.escape(os.path.basename(sheet_path))}(?=\s|$)"), {}
+    for meta in glob.glob(f"{RECORDS}/*/{root}/subagents/**/agent-*.meta.json", recursive=True):
+        agents[os.path.basename(meta)[len("agent-"):-len(".meta.json")]] = (read_yaml(meta, "the record of an agent"), meta[:-len(".meta.json")])
+    for key, (about, record) in agents.items():
+        parent = about.get("parentAgentId")
+        if about.get("agentType") != "qc" or parent and agents.get(parent, ({},))[0].get("agentType") != "orchestrator":
+            continue
+        one = f"{root}/{key}"
+        if os.path.isfile(record + ".jsonl") and any(n == "Bash" and handed.search(str(g.get("command", ""))) for n, g, _t in Record(one).uses):
+            found.append(one)
+    return found
+
+
+def unseen(text, seen):
+    """The numbers of the lines of a text that did not reach an agent. A line too short to tell apart is left out."""
+    return [n for n, line in enumerate(text.split("\n"), 1) if len(line.strip()) >= 10 and line.strip()[:LONGEST] not in seen]
+
+
+def ranges(numbers):
+    """1, 2, 3, 7 as "1-3, 7"."""
+    found = []
+    for n in numbers:
+        if found and n == found[-1][1] + 1:
+            found[-1][1] = n
+        else:
+            found.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in found)
+
+
+def inspection(sheet, record):
+    """What the QC reads whole on a first inspection: the outputs, the job sheet, the extract and the files of rules."""
+    return finished(sheet, record) + [sheet["path"], sheet["extract"]] + rule_files(sheet)
+
+
+def new_lines(sheet, session, since):
+    """After a first verdict: the lines that no earlier QC of the task was shown, which are the corrections. None before it."""
+    earlier = qcs_of(session, sheet["path"])
+    if not earlier:
+        return None
+    seen = "\n".join(Record(one).seen() for one in earlier)
+    return [(path, ranges(lines)) for path in inspection(sheet, Record(session, since)) for lines in [unseen(text_of(path), seen)] if lines]
 
 
 def check_tools(sheet, record):
@@ -556,9 +645,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("sheet").add_argument("sheet")
-    judged = commands.add_parser("criteria")
-    judged.add_argument("criteria")
-    judged.add_argument("extract")
     work = commands.add_parser("work")
     work.add_argument("sheet")
     work.add_argument("session")
@@ -574,18 +660,22 @@ def main():
                 got, total = reached(text_of(path), text)
                 print(f"{got} of {total} lines reached the session: {path}")
             return
-        looks = []
-        if args.command == "criteria":
-            wrong = check_criteria(read_yaml(disk(args.criteria), "the criteria"), passages_of({"extract": disk(args.extract)}))
-        elif args.command == "sheet":
+        looks, fresh = [], None
+        if args.command == "sheet":
             wrong = check_sheet(read_sheet(args.sheet))
         else:
-            wrong, looks = check_task(read_sheet(args.sheet), args.session, args.since)
+            sheet = read_sheet(args.sheet)
+            wrong, looks = check_task(sheet, args.session, args.since)
+            fresh = new_lines(sheet, args.session, args.since)
     except Exception as problem:
         print(f"check-task: COULD NOT RUN, so nothing is passed: {problem}")
         sys.exit(2)
-    for look in looks:
+    for look in [] if wrong else looks:                       # questions for the QC, once nothing else is wrong
         print("LOOK     " + look)
+    for path, lines in fresh or []:
+        print(f"NEW      {path}: lines {lines}")
+    if fresh == []:
+        print("NEW      no line: nothing has changed since the last verdict")
     for reason in wrong:
         print("REFUSED  " + reason)
     print("PASSED" if not wrong else f"{len(wrong)} reason(s) to refuse")
