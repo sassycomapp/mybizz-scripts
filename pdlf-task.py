@@ -338,6 +338,7 @@ def do_progress(project):
     body += ["", "This list shows only the step under way, and it is made anew when the next step begins. "
              "It is made from the PDLF ledger each time a task moves, so it is never edited by hand. "
              "Every step of the project is in `planned-work\\devlog.md`."]
+    body += ["", "## Links", "", "- **Topics:** PDLF"]
     path = f"{library}/step-progress-log.md"
     old = ct.text_of(path) if os.path.isfile(path) else ""
     front = re.match(r"(?s)\A---\n.*?\n---\n", old)

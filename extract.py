@@ -147,6 +147,18 @@ def one_line(text, what):
     return text
 
 
+def cut_in_code(lines, first, last):
+    """True when a code block opens in these lines and is not closed in them."""
+    fence, opened = None, 0
+    for number, line in enumerate(lines[:last], 1):
+        mark = re.match(r"^\s{0,3}(`{3,}|~{3,})(.*)$", line)
+        if mark and fence is None:
+            fence, opened = mark[1], number
+        elif mark and mark[1][0] == fence[0] and len(mark[1]) >= len(fence) and not mark[2].strip():
+            fence = None
+    return fence is not None and opened >= first
+
+
 def passage(row):
     path, lines = source(one_line(row.get("from"), "'from' of a passage"))
     why = one_line(row.get("why"), f"{path}: 'why'")
@@ -175,6 +187,8 @@ def passage(row):
     text = "\n".join(lines[place[0] - 1:place[1]])
     if not text.strip():
         raise Refused(f"{path}: lines {place[0]} to {place[1]} are empty")
+    if inside and path.endswith(".md") and cut_in_code(lines, *place):
+        raise Refused(f"{path}: lines {place[0]} to {place[1]} stop inside a code block; end them after it closes")
     return {"name": name, "first": place[0], "last": place[1], "why": why, "text": text}
 
 
@@ -208,7 +222,7 @@ def unquoted(task, passages, notes):
             listed = json.load(f)["documents"]
     named = {p["name"].partition(" > ")[0] for p in passages}
     told = "\n".join(notes["left_out"] + notes["outdated"])
-    return [f"- {windows(d['path'])}: {'; '.join(d['why'])}" for d in listed if d["group"] in ("open", "tests")
+    return [f"- {windows(d['path'])}: {'; '.join(d['why'])}" for d in listed if d["group"] in ("open", "built", "tests")
             and windows(d["path"]) not in named and windows(d["path"]) not in told]
 
 

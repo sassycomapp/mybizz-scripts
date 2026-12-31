@@ -25,7 +25,7 @@ HOME = "/home/dev-p"
 CUPCAKE = HOME + "/.cupcake/bin/cupcake"
 FALLBACK = HOME + "/.config/cupcake/fallback/.cupcake"
 RULES = HOME + "/.config/cupcake/policies/claude/"
-SECONDS = 20
+SECONDS = 45          # Claude Code itself waits 60; a busy PC needs more than 20
 AGENTS = ("controller", "orchestrator", "librarian", "qc")
 WORKSPACES = {"projects-cs": "dev-mb-3-cs", "projects-fda": "dev-mb-1-fda", "projects-subs": "dev-mb-2-subs",
               "projects-ecom": "dev-mb-4-ecom", "projects-mgmt": "dev-mb-5-mgmt"}
@@ -594,6 +594,27 @@ def limits(call):
     return dict(allowed, started=started)
 
 
+def handed(call, project, place):
+    """The files that the job sheets of the step under way hand over whole: their outputs and their documents under `full`."""
+    if call.get("session_id") == "test":                          # only for the rule tests
+        return ["/mnt/c/dev/dev-mb-1-fda/mb-1-fda-project-library/docs-local/handed-over.md"]
+    sheets = glob.glob("/mnt/c/dev/%s/*-project-library/pdlf-outputs/*/tasks/*task-[0-9][0-9].yaml" % project)
+    if not sheets:
+        return []
+    folder, found = os.path.dirname(max(sheets, key=os.path.getmtime)), set()
+    for sheet in sheets:
+        if os.path.dirname(sheet) != folder:
+            continue
+        part = ""
+        with open(sheet, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                key = re.match(r"^[\s-]*([a-z_]+):", line)
+                part = key.group(1) if key else part
+                if part in ("outputs", "full"):
+                    found.update(place(p)["path"] for p in re.findall(r"/mnt/c/[^\s,\]\"']+", line))
+    return sorted(found)
+
+
 def facts_of(call):
     given = call.get("tool_input")
     given = given if isinstance(given, dict) else {}
@@ -636,7 +657,9 @@ def facts_of(call):
     m = re.match(r"^/mnt/c/dev/(dev-mb-\d-[a-z]+)(?:/|$)", start)
     project = m.group(1) if m else next((p for w, p in WORKSPACES.items()
                                          if re.match(r"^/home/dev-p/claude-workspace/" + w + r"(/|$)", f.named(opened).lower())), "")
-    return {"actor": actor, "agent_type": kind, "project": project, "writes": f.writes, "reads": f.reads,
+    keeper = bool(re.match(r"^/home/dev-p/claude-workspace/projects-cupcake(/|$)", f.named(opened).lower()))   # the only session that drafts rules
+    return {"actor": actor, "agent_type": kind, "project": project, "rulekeeper": keeper,
+            "handed": handed(call, project, f.place) if project and actor in ("subagent", "qc") else [], "writes": f.writes, "reads": f.reads,
             "commands": f.commands, "hosts": f.hosts, "sql": f.sql, "edits": edits, "searches": f.searches, "listings": f.listings,
             "to": receiver(call, given) if tool == "SendMessage" else "",
             "limits": limits(call) if tool in ("Agent", "Task") else {}}

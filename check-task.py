@@ -37,6 +37,7 @@ The job sheet, by the Orchestrator. Its name ends with task-NN.yaml. It points t
     - do: ...
       outputs: [..]
       passages: [1, 4]                  the passages of the extract that govern this item. One that no item names governs the whole task
+      material: [..]                    the Librarian's files by type of data that this item needs, and no other
   full: [..]                            opened in full beside the extract, such as the result of an earlier task
   pointers: [..]                        opened when the work touches them
   skills: [..]
@@ -58,7 +59,9 @@ TEXTS = (".md", ".py", ".html", ".yaml", ".css")   # a finished file the QC read
 WRITES = re.compile(r">|\bcp\b|\bmv\b|\btee\b|sed -i|\.write\(|write_text|dump\(")
 ENOUGH = 40                                  # a line this long is told apart from every other line
 LONGEST = 1500                               # the Read tool cuts a line after 2,000 characters
-MOST = 400_000                               # what one task may have to open: about a third of a session's memory
+CLOSED = re.compile(r"^/mnt/c/(dev/project-library-global/(?!test-suite/)|pdlf/pdlf-library/(specifications|policy|docs)-local/|dev/dev-[^/]+/[^/]+-project-library/docs(-local)?/)")   # the Librarian's
+ONE_FILE = 80_000                            # a file that opens in one go
+MOST = 480_000                               # what one task is given: 120,000 tokens, 30% of the context window, at four characters a token
 LATER = re.compile(r"\b(?:TODO|TBD|FIXME)\b|to be (?:decided|confirmed|added|written)|"
                    r"(?:left|deferred|decided) (?:for|to|in) (?:a )?later|in a later (?:step|session|run)", re.I)
 
@@ -114,6 +117,7 @@ def read_sheet(path):
     for item in sheet["items"]:
         item["outputs"] = [disk(p) for p in item.get("outputs") or []]
         item["passages"] = item.get("passages") or []
+        item["material"] = [disk(p) for p in item.get("material") or []]
     return sheet
 
 
@@ -124,7 +128,13 @@ def content(path):
     for key in ("extract", "criteria"):
         if sheet[key]:
             total.update(hashlib.sha256(re.sub(r"\A---\n.*?\n---\n\n?", "", text_of(sheet[key]), count=1, flags=re.S).encode()).digest())
+    for path in material(sheet):
+        total.update(hashlib.sha256(re.sub(r"\A---\n.*?\n---\n\n?", "", text_of(path) if os.path.isfile(path) else "", count=1, flags=re.S).encode()).digest())
     return total.hexdigest()
+
+
+def material(sheet):
+    return list(dict.fromkeys(p for item in sheet["items"] for p in item.get("material") or []))
 
 
 def outputs(sheet):
@@ -263,7 +273,17 @@ def check_sheet(sheet):
             wrong.append(f"item {number} does not say what is done")
         wrong += [f"item {number}: the extract has no passage {n}" for n in item["passages"] if type(n) is not int or not 1 <= n <= len(passages)]
     wrong += [f"no such document: {p}" for p in sheet["full"] + sheet["pointers"] if not os.path.exists(p)]
-    size = sum(len(p["text"]) for p in passages) + sum(len(text_of(p)) for p in sheet["full"] if os.path.isfile(p))
+    wrong += [f"a document reaches the subagent as passages of the extract, not under pointers: {p}" for p in sheet["pointers"] if CLOSED.match(p)]
+    for path in material(sheet):
+        if not os.path.isfile(path) or not path.endswith("-extract.md"):
+            wrong.append(f"material is a file that the Librarian made: {path}")
+            continue
+        done = subprocess.run([sys.executable, os.path.join(HERE, "extract.py"), "check", path], capture_output=True, text=True, timeout=300)
+        if done.returncode:
+            wrong.append(f"the material {os.path.basename(path)}: {(done.stdout + done.stderr).strip()[:300]}")
+        if len(text_of(path)) > ONE_FILE:
+            wrong.append(f"the material {os.path.basename(path)} holds {len(text_of(path)):,} characters, more than {ONE_FILE:,}: divide it")
+    size = len(text_of(sheet["criteria"])) + sum(len(text_of(p)) for p in material(sheet) if os.path.isfile(p)) + sum(len(p["text"]) for p in passages) + sum(len(text_of(p)) for p in sheet["full"] if os.path.isfile(p))
     if size > MOST:
         wrong.append(f"the task must open {size:,} characters, more than {MOST:,}: cut it into smaller tasks, or name sections")
     try:
@@ -289,7 +309,7 @@ class Record:
         if len(found) != 1:
             raise CannotRun(f"the record of session {session} was not found")
         self.parts, self.uses = [{"seen": [], "writes": {}}], []
-        place = 0
+        place, results = 0, {}                                     # results: what each message showed the agent
         with open(found[0], encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
@@ -299,7 +319,9 @@ class Record:
                 if entry.get("type") == "system" and entry.get("subtype") == "compact_boundary":
                     if since and entry.get("timestamp", "") < since:      # cleared before the task began
                         continue
-                    self.parts.append({"seen": [], "writes": {}})
+                    # A clearing keeps the latest messages as they are. The agent still holds them, so the new part begins with them.
+                    kept = ((entry.get("compactMetadata") or {}).get("preservedMessages") or {}).get("uuids") or []
+                    self.parts.append({"seen": [(place, said) for one in kept for said in results.get(one, [])], "writes": {}})
                     continue
                 content = (entry.get("message") or {}).get("content")
                 if not isinstance(content, list) or (since and entry.get("timestamp", "") < since):
@@ -310,6 +332,7 @@ class Record:
                         said = block.get("content")
                         said = said if isinstance(said, str) else "\n".join(b.get("text", "") for b in said or [] if isinstance(b, dict))
                         self.parts[-1]["seen"].append((place, said))
+                        results.setdefault(entry.get("uuid"), []).append(said)
                     elif block.get("type") == "tool_use":
                         self.uses.append((block.get("name", ""), block.get("input") or {}, entry.get("timestamp", "")))
                         self.wrote(place, block)
@@ -353,7 +376,8 @@ def check_reading(sheet, record):
     extract = load("extract")
     title = lambda n: f"passage {n} of the extract, {passages[n - 1]['name']}"
     given = {n for item in sheet["items"] for n in item["passages"]}
-    work = [(f"item {number}", item["outputs"], [(title(n), passages[n - 1]["text"]) for n in item["passages"]])
+    work = [(f"item {number}", item["outputs"], [(title(n), passages[n - 1]["text"]) for n in item["passages"]]
+             + [(f"the material {os.path.basename(p)}", text_of(p)) for p in item.get("material") or []])
             for number, item in enumerate(sheet["items"], 1) if item["outputs"]]
     work.append(("the task", outputs(sheet), [(title(n), p["text"]) for n, p in enumerate(passages, 1) if n not in given]
                  + [(d, text_of(d)) for d in sheet["full"] if d not in own]))
@@ -377,6 +401,8 @@ def check_reading(sheet, record):
                     again = " after its memory was cleared" if number > 1 else ""
                     wrong.append(f"{label}: opened only after the work it governs{again}: {name}")
                     break
+    if any(": opened only after the work it governs" in reason for reason in wrong):
+        wrong.append("this session cannot put right what it wrote before a rule was open: the task goes to a new subagent")
     return wrong
 
 
