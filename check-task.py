@@ -27,7 +27,7 @@ MADE = (".md", ".py", ".yaml")                     # the same, in a step's outpu
 LONGEST = 1500                                     # the Read tool cuts a line after 2,000 characters
 LATER = re.compile(r"\b(?:TODO|TBD|FIXME)\b|to be (?:decided|confirmed|added|written)|"
                    r"(?:left|deferred|decided) (?:for|to|in) (?:a )?later|in a later (?:step|session|run)", re.I)
-TICKET_STEPS = ("35", "35A", "40", "40B", "36", "37", "38", "38A", "39")     # one ticket passes through these
+TICKET_STEPS = ("35",)                              # this step runs once for each ticket
 
 
 class CannotRun(Exception):

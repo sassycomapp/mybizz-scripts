@@ -10,7 +10,7 @@
 
 FILE is a document of the project, outside the step's output folder, that the step makes or changes. The session may open it from
 then on, and start may be given again with more files. A file that the session writes with a file tool is added by itself.
-A ticket is one piece of work from Step 35 to Step 39, and any of these steps names it.
+Step 35 runs once for each ticket, and the ticket is named behind the step.
 The QC looks twice at most: at the whole work, then at the corrections. After that the step waits for David.
 
 Every command that records something also writes the step progress log, {project}-project-library/step-progress-log.md, for David
@@ -67,19 +67,19 @@ def q(value):
 # ---------------------------------------------------------------- the piece of work
 
 class Work:
-    """One step of a run, or one ticket of the build loop, which the ledger holds under Step 39."""
+    """One step of a run. Step 35 runs once for each ticket."""
     def __init__(self, project, run, step, ticket=""):
         if not all(re.fullmatch(r"[A-Za-z0-9-]+", w) for w in (project, run, step)) or not re.fullmatch(r"[A-Za-z0-9-]*", ticket):
             raise Refused("a project, a run, a step and a ticket are written with letters, digits and hyphens only")
         step = step.upper().zfill(2)
         if (step in ct.TICKET_STEPS) != bool(ticket):
-            raise Refused("a ticket is named with Steps 35 to 40B, and with no other step")
+            raise Refused("a ticket is named with Step 35, and with no other step")
         self.asked = [project, run, step] + ([ticket] if ticket else [])
-        self.project, self.run, self.ticket, self.step = project, run, ticket, "39" if ticket else step
-        self.steps = ct.TICKET_STEPS if ticket else (step,)
+        self.project, self.run, self.ticket, self.step = project, run, ticket, step
         self.library = f"{DEV}/dev-{project}/{project}-project-library"
         self.folder = ct.folder_of(self.step)[0]
         self.home = f"{self.library}/pdlf-outputs/{self.folder}"
+        self.librarian = f"{self.home}/librarian" + (f"/{ticket}" if ticket else "")
         self.name = f"{project}-{self.folder}-{run}" + (f"-{ticket}" if ticket else "")
         self.list, self.looks = f"{self.home}/qc/{self.name}-work.txt", f"{self.home}/qc/{self.name}-looks.txt"
         self.place = f"project_slug = {q(project)} AND run = {q(run)} AND step_number = {q(self.step)} AND ticket = {q(ticket)}"
@@ -118,13 +118,9 @@ class Work:
     def files(self):
         """The whole work: what stands in the step's output folder, and the files named or written outside it."""
         found = []
-        for step in self.steps:
-            folder = ct.folder_of(step)[0]
-            home = f"{self.library}/pdlf-outputs/{folder}"
-            start = f"{self.project}-{folder}-{self.run}" + (f"-{self.ticket}" if self.ticket else "") + "-"
-            for place, inner, names in os.walk(home):
-                inner[:] = [d for d in inner if not re.match(r"librarian$|qc$|tasks$|round-|\.", d)]
-                found += [os.path.join(place, n) for n in names if not n.startswith(".") and (n.startswith(start) or place != home)]
+        for place, inner, names in os.walk(self.home):
+            inner[:] = [d for d in inner if not re.match(r"librarian$|qc$|tasks$|round-|\.", d)]
+            found += [os.path.join(place, n) for n in names if not n.startswith(".") and (n.startswith(self.name + "-") or place != self.home)]
         return sorted(set(found)) + [p for p in self.named() if p not in found]
 
 
@@ -216,7 +212,7 @@ def do_start(work, files):
         work.where = f"{work.place} AND task_no = {number}"
     sql(f"BEGIN; {made} UPDATE tasks SET sheet = {q(work.list)}, sheet_hash = {q(moment)} WHERE {work.where}; "
         f"UPDATE tasks SET status = 'in_progress', session = {q(who)}, started_at = {q(moment)}, evidence_at = NULL, qc_at = NULL WHERE {work.where}; COMMIT;")
-    print(f"STARTED: {work.title}, in session {who}. The Librarian's folder: {work.home}/librarian")
+    print(f"STARTED: {work.title}, in session {who}. The Librarian's folder: {work.librarian}")
 
 
 def evidence(work, row):
@@ -225,15 +221,12 @@ def evidence(work, row):
     work.add([f for f in record.written() if work.belongs(f) and os.path.exists(f)])
     files = work.files()
     wrong = ct.check_work(files) + ct.check_claims(work.project, files, record.seen())
-    done = sql(f"SELECT step_number FROM steps WHERE project_slug = {q(work.project)} AND run = {q(work.run)} AND ticket = {q(work.ticket)} AND status = 'complete';") if work.ticket else []
-    for step in [s for s in work.steps if [s] in done] if work.ticket else [] if work.step in GATE_STEPS else [work.step]:
-        folder = ct.folder_of(step)[0]
-        receipt = f"{work.library}/pdlf-outputs/{folder}/{work.name.replace(work.folder, folder, 1)}-receipt.md"
-        if receipt not in files:
-            wrong.append(f"the step has no receipt: {receipt}")
+    receipt = f"{work.home}/{work.name}-receipt.md"
+    if work.step not in GATE_STEPS and receipt not in files:
+        wrong.append(f"the step has no receipt: {receipt}")
     extract = ct.load("extract")
     for path in record.opened():
-        if re.search(r"/librarian/[^/]+-extract\.md$", path) and os.path.isfile(path):
+        if re.search(r"/librarian/(?:[^/]+/)?[^/]+-extract\.md$", path) and os.path.isfile(path):
             try:
                 changed = [p["name"] for p in extract.read(path)[1] if not extract.standing(p)[0] and extract.disk(p["name"].partition(" > ")[0]) not in files]
             except (extract.Refused, SystemExit):
@@ -243,8 +236,7 @@ def evidence(work, row):
     planned = "\n".join(ct.text_of(p) for p in glob.glob(held + "/*.md") if not p.endswith("/devlog.md"))
     for finding, label in sql("SELECT t.finding_id, t.triage_label FROM triage_findings t JOIN steps s ON s.id = t.step_id WHERE "
                               f"s.project_slug = {q(work.project)} AND s.run = {q(work.run)} AND s.ticket = {q(work.ticket)} "
-                              + ("" if work.ticket else f"AND s.step_number = {q(work.step)} ")
-                              + "AND t.resolved_at IS NULL AND t.triage_label NOT IN ('wontfix', 'clear');"):
+                              f"AND s.step_number = {q(work.step)} AND t.resolved_at IS NULL AND t.triage_label NOT IN ('wontfix', 'clear');"):
         if label != "ready-for-human" or finding not in planned:
             wrong.append(f"a finding is open: {finding}")
     return wrong, files
@@ -304,12 +296,12 @@ def do_inspect(work):
     row, who, looks, files = inspected("inspect", work)
     print(f"{work.title}, look {len(looks) + 1} of {LOOKS}")
     print(f"WRITE    {work.home}/qc/{work.name}-verdict-{len(looks) + 1}.yaml")
-    print(f"LIBRARY  {work.home}/librarian")
+    print(f"LIBRARY  {work.librarian}")
     if looks:
         for n, fault in enumerate(ct.faults_of(verdict_of(looks[-1][1])), 1):
             print(f"FAULT    {n}. {fault.get('place')}: {fault.get('correction')} [{fault.get('rule') or fault.get('test')}]")
     else:
-        for step, test in ct.tests_of(work.steps):
+        for step, test in ct.tests_of([work.step]):
             print(f"TEST     {test}   ({ct.folder_of(step)[1]})")
     for path, lines in left_to_read(work, files, who, looks):
         print(f"READ     {path}: " + (f"lines {lines}" if looks else f"{len(ct.text_of(path)):,} characters"))
@@ -333,7 +325,7 @@ def do_verdict(work, path):
         raise Refused(f"the verdict of this look is {work.home}/qc/{work.name}-verdict-{len(looks) + 1}.yaml")
     verdict = verdict_of(path)
     before = ct.faults_of(verdict_of(looks[-1][1])) if looks else []
-    wrong = ct.check_verdict(verdict, ct.tests_of(work.steps), before)
+    wrong = ct.check_verdict(verdict, ct.tests_of([work.step]), before)
     wrong += [f"not read by the QC: {p}: lines {lines}" for p, lines in left_to_read(work, files, who, looks)]
     if wrong:
         raise Refused("the verdict is not complete:\n   " + "\n   ".join(wrong))
@@ -357,7 +349,7 @@ def do_show(project, run, number=None):
             "SELECT step_number, ticket, title, status, evidence_at IS NOT NULL, coalesce(release_reason, ''), coalesce(session, ''), "
             "coalesce(to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI'), '') "
             f"FROM tasks WHERE project_slug = {q(project)} AND run = {q(run)} AND status <> 'superseded'"
-            + (f" AND step_number = {q('39' if number.upper() in ct.TICKET_STEPS else number.upper().zfill(2))}" if number else "") + " ORDER BY step_number, ticket, task_no;"):
+            + (f" AND step_number = {q(number.upper().zfill(2))}" if number else "") + " ORDER BY step_number, ticket, task_no;"):
         print(" | ".join(c for c in (title, standing(status, ready_), released and f"released: {released}", session and f"session {session} since {since} UTC") if c))
 
 
@@ -385,7 +377,7 @@ def do_progress(project):
     found = sql("SELECT ticket, title, status, evidence_at IS NOT NULL, coalesce(to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+00:00\"'), '') FROM tasks "
                 f"WHERE project_slug = {q(project)} AND run = {q(run)} AND step_number = {q(number)} AND status <> 'superseded' ORDER BY ticket, task_no;")
     day = lambda moment: f"{moment.day} {moment:%B %Y, %H:%M}"
-    lines, tickets = [], number == "39"
+    lines, tickets = [], number in ct.TICKET_STEPS
     for ticket, title, status, ready_, ended in found:
         when = day(datetime.datetime.fromisoformat(ended).astimezone()) if ended and status == "complete" else ""
         lines.append((ticket or number, title, standing(status, ready_), when))

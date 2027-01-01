@@ -34,8 +34,8 @@ SELECT json_build_object(
   'tickets', (SELECT coalesce(json_agg(x), '[]'::json) FROM (
       SELECT l.run, l.ticket,
         json_object_agg(l.step_number, l.status) AS steps,
-        bool_or(l.step_number = '39' AND r.gate_open) AS passed,
-        bool_or(l.step_number = '39' AND l.status = 'in_progress'
+        bool_or(l.step_number = '35' AND r.gate_open) AS passed,
+        bool_or(l.step_number = '35' AND l.status = 'in_progress'
                 AND coalesce(l.notes_for_next_session, '') ILIKE 'Ready for the group review%') AS ready
       FROM live l JOIN row_state r ON r.id = l.id WHERE l.ticket <> '' GROUP BY l.run, l.ticket) x),
   'waiting', (SELECT coalesce(json_agg(json_build_object('run', run, 'step', step_number, 'ticket', ticket,

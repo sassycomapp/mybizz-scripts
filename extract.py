@@ -7,7 +7,7 @@
   python3 /mnt/c/mybizz/scripts/extract.py saved PROJECT WORDS / OTHER WORDS     the saved extracts of a project on these words
   python3 /mnt/c/mybizz/scripts/extract.py copy SAVED EXTRACT    a saved extract of an earlier step, into the folder of this step
 
-Extracts are saved in the project library, pdlf-outputs/{step}/librarian/, and their names end with -extract.md. saved looks
+Extracts are saved in the project library, pdlf-outputs/{step}/librarian/ (for a ticket pdlf-outputs/e35/librarian/{ticket}/), and their names end with -extract.md. saved looks
 in every step. It compares each passage with its source and says which still stand and where; one that does not is never used.
 copy takes over the passages that still stand and names those that do not: they are fetched from their source with add.
 
@@ -396,7 +396,7 @@ def saved(args):
         return 2
     words_of = catalogue().words_of
     asked, found = [set(words_of(a)) for a in " ".join(args.words).split(" / ")], []
-    for path in sorted(glob.glob(home + "/*/librarian/*-extract.md")):
+    for path in sorted(glob.glob(home + "/*/librarian/**/*-extract.md", recursive=True)):
         try:
             requests, passages, notes = read(path)
         except (Refused, SystemExit):

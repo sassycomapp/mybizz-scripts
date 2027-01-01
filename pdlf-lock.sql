@@ -104,7 +104,7 @@ BEGIN
       END IF;
       SELECT count(*) INTO open_count FROM triage_findings t JOIN steps s ON s.id = t.step_id
        WHERE s.project_slug = NEW.project_slug AND s.run = NEW.run AND s.ticket = NEW.ticket
-         AND (s.step_number = NEW.step_number OR NEW.ticket <> '')
+         AND s.step_number = NEW.step_number
          AND t.resolved_at IS NULL AND t.triage_label NOT IN ('wontfix', 'clear', 'ready-for-human');
       IF open_count > 0 THEN
         RAISE EXCEPTION 'LOCK: % has % open finding(s)', what, open_count;
@@ -117,8 +117,6 @@ END $$;
 
 CREATE OR REPLACE FUNCTION public.steps_guard() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
-  loop_step boolean := NEW.ticket <> '' AND NEW.step_number <> '39';
-  key_step  text := CASE WHEN loop_step THEN '39' ELSE NEW.step_number END;
   what text := format('Step %s of %s, run %s%s', NEW.step_number, NEW.project_slug, NEW.run,
                       CASE WHEN NEW.ticket <> '' THEN ', ticket ' || NEW.ticket ELSE '' END);
   every integer;
@@ -128,8 +126,8 @@ BEGIN
   IF TG_OP = 'UPDATE' AND OLD.status IN ('complete', 'skipped')
      AND (NEW.project_slug, NEW.step_number, NEW.ticket) IS NOT DISTINCT FROM (OLD.project_slug, OLD.step_number, OLD.ticket)
      AND (NEW.run = OLD.run OR NEW.run LIKE '%-retired-%') THEN RETURN NEW; END IF;
-  SELECT count(*), count(*) FILTER (WHERE status = 'complete' OR (loop_step AND status = 'in_progress')) INTO every, ready
-    FROM tasks WHERE project_slug = NEW.project_slug AND run = NEW.run AND step_number = key_step
+  SELECT count(*), count(*) FILTER (WHERE status = 'complete') INTO every, ready
+    FROM tasks WHERE project_slug = NEW.project_slug AND run = NEW.run AND step_number = NEW.step_number
      AND ticket = NEW.ticket AND status <> 'superseded';
   IF every = 0 THEN
     RAISE EXCEPTION 'LOCK: % has no task map and cannot close', what;

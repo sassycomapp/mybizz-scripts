@@ -65,7 +65,7 @@ case "$GATE" in
   concept-locked) STEP=21 ;;
   screens-approved) STEP=26 ;;
   architecture-verified) STEP=34 ;;
-  build-verified) STEP=39 ;;
+  build-verified) STEP=35 ;;
   production-released) STEP=44 ;;
   released) STEP=46 ;;
   *) echo "Unknown gate: $GATE" >&2; exit 2 ;;

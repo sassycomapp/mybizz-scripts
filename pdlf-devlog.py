@@ -48,7 +48,7 @@ def section(text, heading):
 
 
 def load_steps():
-    """The 49 steps as (number, name, phase), and the name of each phase."""
+    """The 41 steps as (number, name, phase), and the name of each phase."""
     steps, phases, phase = [], {}, None
     for line in read(STEP_LIST).splitlines():
         m = re.match(r"^## Phase ([A-G]) — (.+)$", line)
@@ -58,8 +58,8 @@ def load_steps():
         m = re.match(rf"^\| ({STEP}) \| ([^|]+) \|", line)
         if m and phase:
             steps.append((m.group(1), m.group(2).strip(), phase))
-    if len(steps) != 49:
-        fail(f"the step list holds {len(steps)} steps, not 49")
+    if len(steps) != 41:
+        fail(f"the step list holds {len(steps)} steps, not 41")
     if len(phases) != 7:
         fail(f"the step list names {len(phases)} phases, not 7")
     return sorted(steps, key=lambda s: (int(re.match(r"\d+", s[0]).group()), s[0])), phases
@@ -170,7 +170,7 @@ def status_of(row, total, waiting):
 def group_status(members, tickets):
     """The status of a group of tickets."""
     state = [tickets.get(t) for t in members]
-    if members and all(t and t["passed"] and t["steps"].get("39") == "complete" for t in state):
+    if members and all(t and t["passed"] and t["steps"].get("35") == "complete" for t in state):
         return "Finished"
     ready = sum(1 for t in state if t and (t["passed"] or t["ready"]))
     if members and ready == len(members):
@@ -229,8 +229,8 @@ def build_run(e, data, library, steps, phases, parts, routes, gates, stops):
                 passed, reopened = bool(row and row["complete"]), False
             run_stops.append([num, g, "Passed" if passed else "Reopened" if reopened else "Not reached"])
     upcoming = next((x for x in run_stops if x[2] != "Passed"), None)
-    ungrouped = "39" in order and not groups
-    before = order.index("39") if ungrouped else None
+    ungrouped = "35" in order and not groups
+    before = order.index("35") if ungrouped else None
     next_is_unknown = ungrouped and (upcoming is None or order.index(upcoming[0]) > before)
     if upcoming and not next_is_unknown and upcoming[2] == "Not reached":
         upcoming[2] = "Next stop"
@@ -272,7 +272,7 @@ def build_run(e, data, library, steps, phases, parts, routes, gates, stops):
     if next_is_unknown:
         out += ["**Next stop:** the first group of tickets, not set yet.", ""]
     elif upcoming:
-        what = f"{label(upcoming[1])}: David {stops['39']}" if upcoming[1] else f"after Step {upcoming[0]}: David {stops[upcoming[0]]}"
+        what = f"{label(upcoming[1])}: David {stops['35']}" if upcoming[1] else f"after Step {upcoming[0]}: David {stops[upcoming[0]]}"
         out += [f"**Next stop:** {what}.", ""]
     asks = []
     for w in waiting:
@@ -317,7 +317,7 @@ def build_run(e, data, library, steps, phases, parts, routes, gates, stops):
                     out.append(table_line("", text, group_status(x[1][1], tickets), ""))
                     stop_line(x)
             if ungrouped:
-                out.append(table_line("🛑", f"**One STOP for each group of tickets: David {stops['39']}**",
+                out.append(table_line("🛑", f"**One STOP for each group of tickets: David {stops['35']}**",
                                       "**Not set yet**", ""))
         out += [table_line(n, names[n], "Not required", "") for n in own if n not in order]
     out.append("")
