@@ -10,7 +10,8 @@
 
 FILE is a document of the project, outside the step's output folder, that the step makes or changes. The session may open it from
 then on, and start may be given again with more files. A file that the session writes with a file tool is added by itself.
-Step 35 runs once for each ticket, and the ticket is named behind the step.
+Step 35 runs once for each ticket, and the ticket is named behind the step. A whole group of tickets may run as one piece of work:
+it is named {n}-group, where n is the number of the group in the run's ticket-list.md.
 The QC looks twice at most: at the whole work, then at the corrections. After that the step waits for David.
 
 Every command that records something also writes the step progress log, {project}-project-library/step-progress-log.md, for David
@@ -364,6 +365,19 @@ def standing(status, ready_):
     return "✅ Done" if status == "complete" else "⬜ To do" if status == "pending" else "🔄 Finished, being checked" if ready_ == "t" else "🔄 Being done"
 
 
+def group_members(library, run, name):
+    """[(number, name)] of the tickets of the group '{n}-group', from the run's ticket-list.md. Empty for a single ticket."""
+    listing, group = f"{library}/pdlf-tickets/{run}/ticket-list.md", re.fullmatch(r"(\d+)-group", name)
+    if not group or not os.path.isfile(listing):
+        return []
+    table = re.search(r"(?ms)^## Groups\n(.*?)(?=^## |\Z)", ct.text_of(listing))
+    row = re.search(rf"(?m)^\| *{group[1]}\b[^|]*\| *(\d+)(?: to (\d+))? *\|", table[1]) if table else None
+    if not row:
+        return []
+    files = [os.path.basename(p)[:-3].split("-", 1) for p in glob.glob(f"{library}/pdlf-tickets/{run}/[0-9]*-f-*.md")]
+    return sorted((n, ticket) for n, ticket in files if n.isdigit() and int(row[1]) <= int(n) <= int(row[2] or row[1]))
+
+
 def do_progress(project):
     """Writes the step the project last moved in. Returns the file, or nothing where there is none to write."""
     library = f"{DEV}/dev-{project}/{project}-project-library"
@@ -380,7 +394,9 @@ def do_progress(project):
     lines, tickets = [], number in ct.TICKET_STEPS
     for ticket, title, status, ready_, ended in found:
         when = day(datetime.datetime.fromisoformat(ended).astimezone()) if ended and status == "complete" else ""
-        lines.append((ticket or number, title, standing(status, ready_), when))
+        members = group_members(library, run, ticket) if tickets else []
+        lines = [line for line in lines if line[0] not in {n for n, _name in members}]      # a later round of a group replaces the earlier
+        lines += [(n, name, standing(status, ready_), when) for n, name in members] or [(ticket or number, title, standing(status, ready_), when)]
     if tickets:                                                         # the tickets that are not begun yet
         have = {int(re.match(r"\d+", t)[0]) for t, *_rest in lines if re.match(r"\d+", t)}
         for path in glob.glob(f"{library}/pdlf-tickets/{run}/[0-9]*-f-*.md"):

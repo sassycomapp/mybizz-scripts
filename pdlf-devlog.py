@@ -120,7 +120,7 @@ def run_order(route, app_number, parts, routes):
 
 
 def load_tickets(library, run, route):
-    """(tickets, groups): the ticket names of the run in build order, and [(label, tickets, what David can try)]."""
+    """(tickets, groups): the ticket names of the run in build order, and [(label, tickets, what David can try, number of the group)]."""
     folder = os.path.join(library, "pdlf-tickets", run)
     names = sorted((f[:-3] for f in os.listdir(folder) if re.match(r"^\d+-f-.+\.md$", f)),
                    key=lambda n: int(n.split("-")[0])) if os.path.isdir(folder) else []
@@ -134,12 +134,34 @@ def load_tickets(library, run, route):
                 first, last = int(n.group(1)), int(n.group(2) or n.group(1))
                 members = [t for t in names if first <= int(t.split("-")[0]) <= last and t not in grouped]
                 grouped |= set(members)
-                groups.append((cells[1], members, cells[2] if len(cells) > 2 else ""))
+                number = re.match(r"\d+", cells[0])
+                groups.append((cells[1], members, cells[2] if len(cells) > 2 else "", number.group() if number else ""))
     if groups or route == "correction":  # a ticket written later, by a correction or by Step 41
-        groups += [(t.split("-")[0], [t], "") for t in names if t not in grouped]
+        groups += [(t.split("-")[0], [t], "", "") for t in names if t not in grouped]
     if route == "correction" and not groups:
-        groups = [("", [], "")]
+        groups = [("", [], "", "")]
     return names, groups
+
+
+def spread(tickets, groups):
+    """Where a group ran as one piece of work, the ledger holds one row for it, {n}-group. That row is given to each of its
+    tickets. Returns how many tickets that adds to the count of Step 35, by status."""
+    added = {}
+    for group in groups:
+        row = tickets.get(f"{group[3]}-group") if group[3] and group[1] else None
+        if row:
+            del tickets[row["ticket"]]
+            new = [t for t in group[1] if t not in tickets]
+            tickets.update({t: {**row, "group": group[3]} for t in new})
+            status = row["steps"].get("35")
+            added[status] = added.get(status, 0) + len(new) - 1
+    return added
+
+
+def called(ticket):
+    """A ticket or a group, as it is named in a sentence."""
+    group = re.fullmatch(r"(\d+)-group", ticket)
+    return f"group {group.group(1)}" if group else f"ticket {ticket}"
 
 
 def status_of(row, total, waiting):
@@ -205,6 +227,11 @@ def build_run(e, data, library, steps, phases, parts, routes, gates, stops):
     waiting = [w for w in data["waiting"] if w["run"] == run]
     tickets = {t["ticket"]: t for t in data["tickets"] if t["run"] == run}
     ticket_names, groups = load_tickets(library, run, route)
+    added = spread(tickets, groups)
+    for num in parts["Tickets"]:
+        if num in found and added:
+            found[num] = {**found[num], "rows": found[num]["rows"] + sum(added.values()),
+                          **{status: found[num][status] + n for status, n in added.items() if status in found[num]}}
 
     def step_state(num):
         row = found.get(num)
@@ -247,9 +274,10 @@ def build_run(e, data, library, steps, phases, parts, routes, gates, stops):
     work = []
     for num in order[1:]:
         if num in parts["Tickets"]:
-            work += [f"Step {num}, {names[num]}, ticket {t}" + (" (blocked)" if state == "blocked" else "")
-                     for t in ticket_names if t in tickets and not tickets[t]["ready"]
-                     for state in [tickets[t]["steps"].get(num)] if state in ("in_progress", "blocked")]
+            work += dict.fromkeys(f"Step {num}, {names[num]}, " + called(f"{tickets[t]['group']}-group" if "group" in tickets[t] else t)
+                                  + (" (blocked)" if state == "blocked" else "")
+                                  for t in ticket_names if t in tickets and not tickets[t]["ready"]
+                                  for state in [tickets[t]["steps"].get(num)] if state in ("in_progress", "blocked"))
         elif states[num][0].startswith("WIP"):
             work.append(f"Step {num}, {names[num]}")
     left = next((n for n in order[1:] if states[n][0] not in ("Run Completed", "Skipped")), None)
@@ -278,7 +306,7 @@ def build_run(e, data, library, steps, phases, parts, routes, gates, stops):
     for w in waiting:
         reason = re.sub(r"(?i)^waiting for david:?\s*", "", plain((w["notes"] or "").strip().splitlines()[0])) \
             if re.match(r"(?i)\s*waiting for david", w["notes"] or "") else plain(w["blockers"])
-        asks.append(f"Step {w['step']}{', ticket ' + w['ticket'] if w['ticket'] else ''}: "
+        asks.append(f"Step {w['step']}{', ' + called(w['ticket']) if w['ticket'] else ''}: "
                     + (reason or "the step is blocked"))
     if review:
         asks.append(f"the review of {label(review[1])[0].lower() + label(review[1])[1:]}")

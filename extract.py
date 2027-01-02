@@ -4,11 +4,12 @@
   python3 /mnt/c/mybizz/scripts/extract.py make LIST EXTRACT     copy every passage of LIST from its source into EXTRACT
   python3 /mnt/c/mybizz/scripts/extract.py add LIST EXTRACT      the same, added to an extract that exists
   python3 /mnt/c/mybizz/scripts/extract.py check EXTRACT         compare every passage with its source, as it is now
-  python3 /mnt/c/mybizz/scripts/extract.py saved PROJECT WORDS / OTHER WORDS     the saved extracts of a project on these words
-  python3 /mnt/c/mybizz/scripts/extract.py copy SAVED EXTRACT    a saved extract of an earlier step, into the folder of this step
+  python3 /mnt/c/mybizz/scripts/extract.py saved PROJECT WORDS / OTHER WORDS     the saved extracts of every application on these words
+  python3 /mnt/c/mybizz/scripts/extract.py copy SAVED EXTRACT    a saved extract, into the folder of this step
 
 Extracts are saved in the project library, pdlf-outputs/{step}/librarian/ (for a ticket pdlf-outputs/e35/librarian/{ticket}/), and their names end with -extract.md. saved looks
-in every step. It compares each passage with its source and says which still stand and where; one that does not is never used.
+in every step of PROJECT and then of every other application. Of another application it gives only what was copied from shared
+documents, never what belongs to that application alone; copy does the same. saved compares each passage with its source and says which still stand and where; one that does not is never used.
 copy takes over the passages that still stand and names those that do not: they are fetched from their source with add.
 
 Each file is small and holds one subject, so that an agent opens only what its piece of work needs: make refuses a file of
@@ -63,7 +64,22 @@ def disk(path):
     return f"/mnt/{m[1].lower()}/" + m[2].replace("\\", "/") if m else path.strip()
 
 
+DEV = "/mnt/c/dev"
 HOME = re.compile(r"/pdlf-outputs/[^/]+/librarian/")      # where extracts are saved, in every step of a project
+
+
+def library(project):
+    return f"{DEV}/dev-{project}/{project}-project-library"
+
+
+def owner(address):
+    """The project whose own folder holds this document, or None for a shared document."""
+    m = re.match(re.escape(DEV) + r"/dev-([a-z0-9-]+)/", disk(address))
+    return m[1] if m and os.path.isdir(library(m[1])) else None
+
+
+def usable(address, project):
+    return project is None or owner(address) in (None, project)
 
 
 def windows(path):
@@ -309,7 +325,7 @@ def save(args, requests, passages, notes):
 
 
 def copy(args):
-    """A saved extract of an earlier step, with what still stands of it, into this step's folder."""
+    """A saved extract of an earlier step or of another application, with what still stands of it, into this step's folder."""
     try:
         requests, passages, notes = read(args.saved)
     except Refused as fault:
@@ -318,19 +334,25 @@ def copy(args):
     if os.path.exists(args.extract):
         print(f"REFUSED  it exists already: {args.extract}\nNothing was written.")
         return 1
-    kept, gone = [], []
+    kept, gone, project = [], [], owner(os.path.abspath(args.extract))
     for p in passages:
+        if not usable(p["name"].partition(" > ")[0], project):
+            gone.append(f"NOT TAKEN  {p['name']}: it belongs to another application")
+            continue
         stands, place = standing(p)
         if stands:
             first, last = map(int, re.findall(r"\d+", place))
             kept.append(dict(p, first=first, last=last))
         else:
             gone.append(f"FETCH AGAIN  {p['name']}: {place}. {p['why']}")
-    gone += [f"SEARCH AGAIN  no source was found for: {row[2:]}" for row in notes["no_source"]]
+    if usable(os.path.abspath(args.saved), project):
+        gone += [f"SEARCH AGAIN  no source was found for: {row[2:]}" for row in notes["no_source"]]
+    said = {key: [row for row in notes[key] if all(usable(a, project) for a in re.findall(r"[A-Z]:\\[^>:]*?\.\w+", row))]
+            for key in ("conflicts", "outdated")}
     if not kept:
         print("\n".join(gone) + "\nNothing of it still stands, so nothing was written.")
         return 1
-    code = save(args, requests, kept, dict({key: [] for key, _t in NOTES}, conflicts=notes["conflicts"], outdated=notes["outdated"]))
+    code = save(args, requests, kept, dict({key: [] for key, _t in NOTES}, **said))
     print("\n".join(gone))
     return code
 
@@ -390,27 +412,37 @@ def saved(args):
     if not re.fullmatch(r"[a-z0-9-]+", args.project):
         print("extract: PROJECT is a slug, such as mb-1-fda")
         return 2
-    home = f"/mnt/c/dev/dev-{args.project}/{args.project}-project-library/pdlf-outputs"
+    home = library(args.project) + "/pdlf-outputs"
     if not os.path.isdir(home):
         print(f"extract: no such project: {home}")
         return 2
     words_of = catalogue().words_of
     asked, found = [set(words_of(a)) for a in " ".join(args.words).split(" / ")], []
-    for path in sorted(glob.glob(home + "/*/librarian/**/*-extract.md", recursive=True)):
+    others = sorted(set(glob.glob(f"{DEV}/dev-mb-*/mb-*-project-library/pdlf-outputs")) - {home})
+    for path in [p for h in [home] + others for p in sorted(glob.glob(h + "/*/librarian/**/*-extract.md", recursive=True))]:
         try:
             requests, passages, notes = read(path)
         except (Refused, SystemExit):
             print(f"NOT USABLE  {path}: extract.py did not write it so, or it was changed")
             continue
+        own = path.startswith(home + "/")
+        if not own:
+            passages = [p for p in passages if usable(p["name"].partition(" > ")[0], args.project)]
+            notes = dict(notes, no_source=[])
+            if not passages:
+                continue
         subject = set(words_of(" ".join(requests + [p["name"].rpartition("\\")[2] + " " + p["why"] for p in passages] + notes["no_source"])))
         score = max((len(a & subject) / len(a) for a in asked if a), default=0)
         if score >= 0.5:
-            found.append((score, path, requests, passages, notes))
-    shown = set()                                                        # a passage that two files hold is named once
-    for _score, path, requests, passages, notes in sorted(found, key=lambda f: -f[0])[:8]:
+            found.append((score, own, path, requests, passages, notes))
+    shown, files = set(), 0                                                       # a passage that two files hold is named once
+    for _score, _own, path, requests, passages, notes in sorted(found, key=lambda f: (-f[0], not f[1])):
         fresh = [p for p in passages if (p["name"], p["text"]) not in shown]
         if passages and not fresh:
             continue
+        files += 1
+        if files > 8:
+            break
         shown.update((p["name"], p["text"]) for p in fresh)
         print(f"\n{path} ({os.path.getsize(path):,} characters)\n  Asked: {'; '.join(requests)}")
         for p in fresh:

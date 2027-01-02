@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as place:
     home = place + "/dev-x-app/x-app-project-library/pdlf-outputs"
     librarian = home + "/c23/librarian"
     os.makedirs(librarian)
-    extract.PLACES, extract.windows = (place + "/",), lambda path: path
+    extract.DEV, extract.PLACES, extract.windows = place, (place + "/",), lambda path: path
     for name, text in (("roles.md", "## Roles\n\nOnly the Owner may delete a booking, and the screen says so to everyone else.\n"),
                        ("screens.md", "## Screens\n\n" + "A long line of a screen that fills the file beyond its limit, again and again.\n" * 500)):
         with open(f"{place}/{name}", "w", encoding="utf-8") as f:
@@ -81,10 +81,6 @@ with tempfile.TemporaryDirectory() as place:
     code, said = made("x-question-roles-extract.md", "roles.md", "Roles")
     say("a small file of one subject is made", code == 0)
 
-    # "saved" looks under /mnt/c/dev: the copy of the library stands in for it
-    real = extract.glob.glob, extract.os.path.isdir
-    extract.glob.glob = lambda pattern: real[0](pattern.replace("/mnt/c/dev/dev-x-app/x-app-project-library/pdlf-outputs", home))
-    extract.os.path.isdir = lambda path: real[1](path.replace("/mnt/c/dev/dev-x-app/x-app-project-library/pdlf-outputs", home))
     ask = argparse.Namespace(project="x-app", words=["delete", "a", "booking"])
     say("a question already answered is served from the saved file", "STANDS " in quietly(extract.saved, ask)[1] and "x-question-roles-extract.md" in quietly(extract.saved, ask)[1])
     said = quietly(extract.copy, argparse.Namespace(saved=librarian + "/x-question-roles-extract.md", extract=home + "/c24/librarian/x-c24-roles-extract.md"))
@@ -95,5 +91,4 @@ with tempfile.TemporaryDirectory() as place:
     say("a changed source makes the saved passage invalid", "CHANGED  " in after and "STANDS " not in after)
     said = quietly(extract.copy, argparse.Namespace(saved=librarian + "/x-question-roles-extract.md", extract=home + "/c25/librarian/x-c25-roles-extract.md"))
     say("a saved file whose source changed is not copied", said[0] == 1 and "FETCH AGAIN" in said[1] and not os.path.exists(home + "/c25"))
-    extract.glob.glob, extract.os.path.isdir = real
 sys.exit(0 if all(results) else 1)
